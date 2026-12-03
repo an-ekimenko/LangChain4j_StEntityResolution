@@ -28,15 +28,15 @@ Instead of mutating volatile staging tables, this service maintains a lightweigh
        │                             [LangChain4j + Ollama (qwen2.5:7b)]
        │                                            │ (Structured JSON)
        │                                            ▼
-       │                                   [NumericGuardrail] ──► Splits distinct numbers, dimensions & packaging
-       │                                            │
-       │                                            ▼
-       │                             [MappingValidationService] ──► Jaro-Winkler + LLM-as-a-Judge Audit
-       │                                     │              │
-       │                          [AUTO_VERIFIED]    [NEEDS_REVIEW]
-       │                                 │                  │
-       │                                 ▼                  ▼
-       │                      [Active Rules in MDM_Unit_Dictionary] (Quarantined until manual approval)
+       │                                   [NumericGuardrail] ──► YAML Rules + Levenshtein/Jaro-Winkler Audit
+       │                                      │            │
+       │                        (Unknowns) ◄──┘            ▼
+       │                             │       [MappingValidationService] ──► YAML Single-Letter Guard + LLM-as-a-Judge
+       │                             ▼                     │              │
+       │            [logs/*-candidates.yml]     [AUTO_VERIFIED]    [NEEDS_REVIEW]
+       │                                               │                  │
+       │                                               ▼                  ▼
+       │                                    [Active Rules in MDM_Unit_Dictionary] (Quarantined until manual approval)
        │
        └──► (2) Delta Lookup (LEFT JOIN) ──► Identify rows where st_Name != Active CanonicalName
                                                     │
@@ -59,11 +59,16 @@ Instead of mutating volatile staging tables, this service maintains a lightweigh
 ## 🛡️ Key Engineering Features
 
 * **Incremental Dictionary Caching & Quarantine (`MDM_Unit_Dictionary`):** Deduplicates units before LLM inference, isolating unverified mappings into a `NEEDS_REVIEW` quarantine state with `ValidationReason` audit logs.
-* **Deterministic Composite Guardrails (`NumericGuardrail`):** Validates LLM clusters using regex signatures (`[container_anchor]#[number:normalized_unit]`) to prevent numeric, dimensional, and packaging collisions.
-* **Multi-Stage Mapping Verification (`MappingValidationService`):**
-  * **Scale & Prefix Protection:** Preserves scale multipliers (`тыс`, `млн`, `млрд`) and restricts single-letter unit conversions (`"л"`, `"м"`, `"г"`, `"т"`) via a strict synonym whitelist.
-  * **Lexical & Script Auditing:** Prevents unauthorized Latin-Cyrillic substitution (`"компл"` ≠ `"comp"`), limits length inflation, and scores string similarity via `JaroWinklerSimilarity`.
-  * **LLM-as-a-Judge (`UnitVerifierAgent`):** Executes secondary AI checks on non-trivial substitutions (`DirtyName != CanonicalName`) to confirm semantic equivalence.
+- **Deterministic Composite Guardrails & Externalized Rules (`NumericGuardrail`):**
+  - **External YAML Rule Engines (`config/unit-rules.yml` & `config/container-rules.yml`):** Decouples stemming prefixes and exact alias dictionaries from Java code, enabling zero-recompilation updates for measurement units and packaging types.
+  - **Composite Signature Validation:** Splits LLM clusters using strict structural signatures (`[scale_multiplier]:[container_anchor]:[standalone_unit]#[number:normalized_unit]`) to prevent numeric, dimensional, and packaging collisions.
+  - **Typo-Tolerant Container Matching (Levenshtein + Jaro-Winkler):** Recovers misspelled packaging tokens (e.g., `"канстра"` → `"канистра"`) by combining bounded Levenshtein edit distance with a strict Jaro-Winkler similarity threshold (`>= 0.90`) on tokens of at least 5 characters, preventing false positives between short similar words (e.g., `"банка"` vs. `"бочка"`).
+  - **Automated Rule Discovery (`UnknownRulesCollector`):** Tracks unrecognized units and container candidates during each run, logging new discoveries to `logs/unknown-units.log` and exporting frequency-sorted YAML templates (`logs/unit-rules-candidates.yml` and `logs/container-rules-candidates.yml`) ready for manual review and copy-paste into `config/`.
+- **Multi-Stage Mapping Verification (`MappingValidationService`):**
+  - **Config-Driven Single-Letter & Canonical Protection:** Dynamically loads canonical unit/container registries (`standardShortUnits`) and single-letter rules (`"л"`, `"м"`, `"г"`, `"т"`) from `config/unit-rules.yml` and `config/container-rules.yml`. Preserves scale multipliers (`тыс`, `млн`, `млрд`) and blocks unverified prefix collapses of full words (e.g., preventing `"лист"` from collapsing into `"л"`) by verifying stems and exact aliases.
+  - **Lexical & Script Auditing:** Prevents unauthorized Latin-Cyrillic substitution (`"компл"` ≠ `"comp"`), limits length inflation, and scores string similarity via `JaroWinklerSimilarity`.
+  - **LLM-as-a-Judge (`UnitVerifierAgent`):** Executes secondary AI checks on non-trivial substitutions (`DirtyName != CanonicalName`) to confirm semantic equivalence.
+
 * **CPU-Optimized Inference & Batch Checkpointing:** Uses native Ollama JSON mode (`.format("json")`, `temperature = 0.0`), dynamic context filtering (`relevantCanonicals`), and incremental batch persistence (`batch_size: 5`) for fault-tolerant recovery.
 * **Idempotent Delta Persistence & Resilience:** Performs pre-persistence `LEFT JOIN` delta checks backed by `HibernateBatchExecutor` with exponential backoff and jitter.
 * **Shared-Dependency Deployment Topology:** Offloads third-party JARs to `../dependencies/` and generates YAML execution receipts (`exchange/result.yaml`).
@@ -72,42 +77,43 @@ Instead of mutating volatile staging tables, this service maintains a lightweigh
 
 ## 📂 Project Structure & Component Responsibilities
 
-The project is structured under `LangChain4j_StEntityResolution/` with configuration templates, exchange status files, core Java source code, and resources:
+The project is structured under `LangChain4j_StEntityResolution/` with configuration templates, external rule dictionaries, exchange status files, runtime discovery logs, core Java source code, and resources:
 
-* **`config/`**: Contains `properties.yaml.dist` (incremental/full source views, DB retry budgets, Ollama parameters) and `Hibernate.cfg.xml.dist` (MS SQL Server connection with HikariCP and P6Spy).
+* **`config/`**: Contains `properties.yaml.dist` (incremental/full source views, DB retry budgets, Ollama parameters), `Hibernate.cfg.xml.dist` (MS SQL Server connection with HikariCP and P6Spy), `unit-rules.yml` (canonical measurement units, stems, and aliases), and `container-rules.yml` (packaging/container stemming and alias rules).
 * **`exchange/`**: Features `result.yaml` for execution status receipts used by external orchestrators (Airflow / Control-M).
+* **`logs/`**: Stores application and SQL telemetry logs (`commons-log.log`, `p6spy.log`, `unknown-units.log`) and frequency-sorted YAML candidate templates (`unit-rules-candidates.yml`, `container-rules-candidates.yml`) generated for manual review.
 * **`src/main/java/by/beloil/ai/mdm/`**: 
-  * `config/`: Jackson-mapped configuration model (`AppConfig.java`) and Google Guice 7 dependency injection bindings (`AIProxyModule.java`).
+  * `config/`: Jackson-mapped configuration models (`AppConfig.java`, `UnitRulesConfig.java`, `ContainerRulesConfig.java`) and Google Guice 7 dependency injection bindings (`AIProxyModule.java`).
   * `hibernate/`: Transactional session management, JDBC batching, and monotonic-clock exponential backoff (`HibernateBatchExecutor.java`).
   * `model/`: Domain models and enums including `DictionaryStatus` (quarantine/approval lifecycle), `UnitGroup`, `UnitNormalizationResult`, `VerificationVerdict`, JPA entities (`UnitDictionaryEntity`, `GoodsSpaceTypeEntity`), and composite keys (`GoodsSpaceTypePK`).
   * `repository/`: SQL delta lookup (`LEFT JOIN`), dictionary loading, and SAP BW `YYYYMMDD` date parsing (`MdmUnitRepository.java`).
-  * `service/`: Core business logic containing LangChain4j declarative AI services (`UnitNormalizerAgent.java`, `UnitVerifierAgent.java`), composite regex guardrails (`NumericGuardrail.java`), multi-stage validation (`MappingValidationService.java`), and the 4-step orchestrator (`EntityResolutionPipeline.java`).
+  * `service/`: Core business logic containing LangChain4j declarative AI services (`UnitNormalizerAgent.java`, `UnitVerifierAgent.java`), composite regex guardrails (`NumericGuardrail.java`), multi-stage validation (`MappingValidationService.java`), unrecognized token tracking (`UnknownRulesCollector.java`), and the 4-step orchestrator (`EntityResolutionPipeline.java`).
   * Root launcher: `MainLauncher.java` for CLI bootstrap (`fsv` flag support), explicit JVM termination, and YAML receipt generation.
 * **`src/main/resources/`**: Log4j2 configuration (`Log4j2.xml`) and P6Spy SQL mutation filter (`spy.properties`).
 * **`pom.xml`**: Maven build configuration with external `../dependencies/` runtime packaging.
-```
+
+```text
 LangChain4j_StEntityResolution/
-├── config/                   # External configuration files (properties.yaml, Hibernate MS SQL)
-├── exchange/                 # Execution status receipts for external schedulers (result.yaml)
+├── config/                    # External configuration files & rule dictionaries (properties.yaml, Hibernate MS SQL, unit-rules.yml, container-rules.yml)
+├── exchange/                  # Execution status receipts for external schedulers (result.yaml)
+├── logs/                      # Runtime logs (commons.log, p6spy.log, unknown-units.log) & YAML rule candidates
 ├── src/main/
 │   ├── java/by/beloil/ai/mdm/
-│   │   ├── config/           # Configuration models and DI bindings (Google Guice)
-│   │   ├── hibernate/        # Session manager, batching, and Exponential Backoff retries
-│   │   ├── model/            # JPA entities, enums, and DTOs (including LangChain4j JSON schemas)
-│   │   ├── repository/       # Native SQL delta queries and SAP BW date parsing
-│   │   ├── service/          # AI agents, entity resolution pipeline, guardrails, and LLM-as-a-Judge
-│   │   └── MainLauncher.java # CLI application entry point
-│   └── resources/            # Logging and SQL telemetry configurations (Log4j2, P6Spy)
-└── pom.xml                   # Maven build descriptor
+│   │   ├── config/            # Configuration models and DI bindings (Google Guice)
+│   │   ├── hibernate/         # Session manager, batching, and Exponential Backoff retries
+│   │   ├── model/             # JPA entities, enums, and DTOs (including LangChain4j JSON schemas)
+│   │   ├── repository/        # Native SQL delta queries and SAP BW date parsing
+│   │   ├── service/           # AI agents, entity resolution pipeline, guardrails, unknown rules collector, and LLM-as-a-Judge
+│   │   └── MainLauncher.java  # CLI application entry point
+│   └── resources/             # Logging and SQL telemetry configurations (Log4j2, P6Spy)
+└── pom.xml                    # Maven build descriptor
 ```
-
----
 
 ## 🛠 Tech Stack
 
 * **Core & DI:** Java 17+ *(required by LangChain4j 1.x, Google Guice 7, Hibernate 6+, immutable `record` schemas for structured LLM outputs, and LTS G1GC memory efficiency)*, Google Guice 7, Lombok
 * **AI & Inference:** LangChain4j (`1.0.0-beta2`), Ollama (`qwen2.5:7b`, JSON Schema Structured Outputs, LLM-as-a-Judge)
-* **Validation & NLP Metrics:** Apache Commons Text (`JaroWinklerSimilarity`), Regex Composite Guardrails
+* **Validation & NLP Metrics:** Apache Commons Text (`JaroWinklerSimilarity`, `LevenshteinDistance`), Regex Composite & YAML-Driven Guardrails
 * **Persistence & Pooling:** Hibernate ORM 6, HikariCP, MS SQL Server JDBC, P6Spy
 * **Serialization & Logging:** Jackson YAML, Log4j2 / SLF4J
 
@@ -123,9 +129,17 @@ LangChain4j_StEntityResolution/
 
 
 ### 2. Configuration
+
 Copy the `.dist` templates in `config/` and remove the `.dist` extension:
-* `config/Hibernate.cfg.xml` — configure MS SQL Server host, credentials, and SSL parameters.
-* `config/properties.yaml` — specify the source view (`GoodsWholesale_CHNG_DirtyST`), Ollama URL, `num_ctx`, and `batch_size`.
+
+- `config/Hibernate.cfg.xml` — configure MS SQL Server host, credentials, and SSL parameters.
+- `config/properties.yaml` — specify the source view (`GoodsWholesale_CHNG_DirtyST`), Ollama URL, `num_ctx`, and `batch_size`.
+
+Review or extend the pre-configured normalization dictionaries in `config/` (no `.dist` copying required):
+
+- `config/unit-rules.yml` — defines canonical measurement units, word stems, and exact aliases (e.g., `"м3"`, `"шт"`, `"кг"`, `"л"`).
+- `config/container-rules.yml` — defines canonical packaging and container types, stems, and abbreviations (e.g., `"канистра"`, `"бочка"`, `"комплект"`).
+
 
 ### 3. Build & Run
 
@@ -156,3 +170,39 @@ timestamp: "2026-11-25T16:30:00"
 records_upserted: 142
 duration_ms: 18450
 ```
+### 5. Unknown Rules Discovery (`logs/`)
+
+When the guardrail encounters unrecognized measurement units or potential packaging/container tokens during normalization, `UnknownRulesCollector` logs new discoveries in real time to **`logs/unknown-units.log`** and exports frequency-sorted YAML templates upon completion:
+
+- **`logs/unit-rules-candidates.yml`** — candidate rules ready for review and insertion into `config/unit-rules.yml`.
+- **`logs/container-rules-candidates.yml`** — candidate rules ready for review and insertion into `config/container-rules.yml`.
+
+**Example (`logs/container-rules-candidates.yml`):**
+
+```yaml
+# Auto-generated candidates for containerRules (sorted by frequency)
+# Review each entry, fill in 'canonical' and 'stem' if valid, and copy into config
+containerRules:
+  # Frequency: 1 | Sample: "тысяча штук"
+  - canonical: "тысяча"
+    stem: "тысяча"
+    aliases: ["тысяча"]
+
+  # Frequency: 1 | Sample: "пара (2 шт)"
+  - canonical: "пара"
+    stem: "пара"
+    aliases: ["пара"]
+```
+
+**Example (`logs/unit-rules-candidates.yml`):**
+
+```yaml
+# Auto-generated candidates for unitRules (sorted by frequency)
+# Review each entry, fill in 'canonical' and 'stem' if valid, and copy into config
+unitRules:
+  # Frequency: 42 | Sample: "труба пнд 100 пог м"
+  - canonical: "пог м"
+    stem: "пог м"
+    aliases: ["пог м"]
+```
+
