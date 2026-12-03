@@ -19,6 +19,11 @@
     <File name="p6spy" fileName="${logDir}/p6spy.log" append="false">
       <PatternLayout pattern="[%-5level] %d{yyyy-MM-dd HH:mm:ss} [%t] %c - %msg%n"/>
     </File>
+
+    <!-- Dedicated file for unknown measurement unit candidates -->
+    <File name="unknown-units" fileName="${logDir}/unknown-units.log" append="true">
+      <PatternLayout pattern="%d{yyyy-MM-dd HH:mm:ss} - %msg%n"/>
+    </File>
   </Appenders>
 
   <Loggers>
@@ -30,6 +35,11 @@
     <!-- Route P6Spy SQL logs to dedicated file -->
     <Logger name="p6spy" level="info" additivity="false">
       <AppenderRef ref="p6spy"/>
+    </Logger>
+
+    <!-- Route unknown unit discovery logs to dedicated file -->
+    <Logger name="UNKNOWN_UNITS_DISCOVERY" level="info" additivity="false">
+      <AppenderRef ref="unknown-units"/>
     </Logger>
 
     <!-- Application-level logging -->

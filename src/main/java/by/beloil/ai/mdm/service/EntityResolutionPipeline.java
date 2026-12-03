@@ -10,6 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.*;
 import java.util.stream.Collectors;
 
+
 /**
  * Orchestrates the Master Data Management (MDM) entity resolution pipeline for units of measurement.
  * <p>
@@ -89,16 +90,42 @@ public class EntityResolutionPipeline {
 
             for (int i = 0; i < newTrimmedUnits.size(); i += batchSize) {
                 int currentBatchNum = (i / batchSize) + 1;
+
+                // Batch example - [бутылка, ведро 9 кг, канистра 10 кг, канистра 20 л, канистра 4,5 л]
                 List<String> batch = newTrimmedUnits.subList(i, Math.min(i + batchSize, newTrimmedUnits.size()));
                 List<UnitDictionaryEntity> batchEntries = new ArrayList<>();
 
                 log.info("Sending batch {}/{} to LLM (size: {}): {}",
                         currentBatchNum, totalBatches, batch.size(), batch);
 
+                
+                /* The main unit values for which a broad search is not required 
+                 * (otherwise, all canisters/bottles will be retrieved).
+                 */
+                Set<String> stopWords = Set.of("кг", "гр", "г", "мг", "л", "мл", "шт", "м", "см", "мм", "упак", "компл");
+
+                /* Extract only container names and multipliers from the batch 
+                 * (for example: "туба", "канистра", "ведро", "тыс").
+                 */
+                Set<String> batchKeywords = batch.stream()
+                        .flatMap(b -> Arrays.stream(b.toLowerCase().split("[^а-яёa-z]+")))
+                        .filter(token -> token.length() >= 2 && !stopWords.contains(token))
+                        .collect(Collectors.toSet());
+                
+                /* Keep short basic standards (<= 8, for example, “бутылка”, “шт”, “кг”) or 
+                 * long standards that match the container name/multiplier.   
+                 */
+                Set<String> relevantCanonicals = existingCanonicals.stream()
+                     .filter(c -> c.length() <= 8 || Arrays.stream(c.toLowerCase().split("[^а-яёa-z]+"))
+                             .anyMatch(batchKeywords::contains))
+                     .collect(Collectors.toCollection(TreeSet::new));
+
+                /*
                 Set<String> relevantCanonicals = existingCanonicals.stream()
                         .filter(c -> c.length() <= 8 || batch.stream().anyMatch(b ->
                                 b.split("\\s+")[0].equalsIgnoreCase(c.split("\\s+")[0])))
                         .collect(Collectors.toCollection(TreeSet::new));
+                */
 
 
                 UnitNormalizationResult llmResult = agent.normalizeBatch(relevantCanonicals, batch);
@@ -109,9 +136,11 @@ public class EntityResolutionPipeline {
                 }
 
                 // Enforce strict structural rules (numbers, dimensions, container anchors)
-                List<UnitGroup> verifiedGroups = guardrail.validateAndSplit(llmResult.groups());
+                //List<UnitGroup> verifiedGroups = guardrail.validateAndSplit(llmResult.groups());
+                
+                List<UnitNormalizationResult.UnitGroup> verifiedGroups = guardrail.validateAndSplit(llmResult.groups());
 
-                for (UnitGroup group : verifiedGroups) {
+                for (UnitNormalizationResult.UnitGroup group : verifiedGroups) {
                     if (group.canonicalName() == null || group.variants() == null) continue;
                     String canonical = group.canonicalName().trim();
                     if (canonical.isEmpty()) continue;
@@ -147,15 +176,17 @@ public class EntityResolutionPipeline {
         }
 
 
-        // 4. Second pass: select only the delta of records (UIDDocument, Line, DateStart) requiring substitution
+        // !!!4. Second pass: select only the delta of records (UIDDocument, Line, DateStart) requiring substitution
+        
         List<GoodsSpaceTypeEntity> recordsToFix = repository.fetchRecordsRequiringNormalization(
                 sourceViewName, activeDictionary);
         log.info("Found {} records requiring normalization for GoodsWholesale_AISpaceType.", recordsToFix.size());
 
         if (!recordsToFix.isEmpty()) {
-            repository.saveNormalizedRecordsBatch(recordsToFix);
+            //!!!repository.saveNormalizedRecordsBatch(recordsToFix);
         }
 
         return recordsToFix.size();
+        
     }
 }

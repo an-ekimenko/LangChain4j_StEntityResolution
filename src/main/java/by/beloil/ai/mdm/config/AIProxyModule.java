@@ -5,6 +5,7 @@ import by.beloil.ai.mdm.model.UnitDictionaryEntity;
 import by.beloil.ai.mdm.service.NumericGuardrail;
 import by.beloil.ai.mdm.service.UnitNormalizerAgent;
 import by.beloil.ai.mdm.service.UnitVerifierAgent;
+import by.beloil.ai.mdm.service.UnknownRulesCollector;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
@@ -20,6 +21,7 @@ import org.hibernate.cfg.Configuration;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Set;
 
@@ -40,9 +42,13 @@ public class AIProxyModule extends AbstractModule {
     @Singleton
     public AppConfig provideAppConfig() throws IOException {
         ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
-        return mapper.readValue(new File("config/properties.yaml"), AppConfig.class);
+        try {
+        	return mapper.readValue(new File("config/properties.yaml"), AppConfig.class);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to load config/properties.yaml", e);
+        }
     }
-
+    
     /**
      * Initializes the Hibernate {@link SessionFactory} from {@code config/Hibernate.cfg.xml}
      * and registers the MDM JPA entity classes.
@@ -77,6 +83,7 @@ public class AIProxyModule extends AbstractModule {
                 .numCtx(llm.getNumCtx())
                 .timeout(Duration.ofSeconds(llm.getTimeoutSeconds()))
                 .format("json")
+                .supportedCapabilities(Set.of(Capability.RESPONSE_FORMAT_JSON_SCHEMA))
                 .maxRetries(llm.getMaxRetries())
                 .build();
     }
@@ -96,16 +103,25 @@ public class AIProxyModule extends AbstractModule {
                 .build();
     }
 
+    
     /**
      * Provides the post-processing numeric guardrail used to validate LLM-grouped units.
      *
+     * @param unitConfig            external measurement unit rules configuration
+     * @param containerConfig       external packaging/container rules configuration
+     * @param unknownRulesCollector thread-safe collector for unrecognized unit and container candidates
      * @return singleton {@link NumericGuardrail} instance
      */
     @Provides
     @Singleton
-    public NumericGuardrail provideNumericGuardrail() {
-        return new NumericGuardrail();
+    public NumericGuardrail provideNumericGuardrail(
+            UnitRulesConfig unitConfig,
+            ContainerRulesConfig containerConfig,
+            UnknownRulesCollector unknownRulesCollector) {
+        return new NumericGuardrail(unitConfig, containerConfig, unknownRulesCollector);
     }
+
+
     
     /**
      * Creates the LangChain4j declarative AI service proxy implementing {@link UnitVerifierAgent}
@@ -121,7 +137,41 @@ public class AIProxyModule extends AbstractModule {
                 .chatLanguageModel(model)
                 .build();
     }
+    
+    /**
+     * Loads and parses the external YAML configuration file ({@code config/unit-rules.yml})
+     * into a {@link UnitRulesConfig} instance.
+     *
+     * @return populated {@link UnitRulesConfig} used to match "number + unit" combinations
+     */
+    @Provides
+    @Singleton
+    public UnitRulesConfig provideUnitRulesConfig() {
+        ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
+        try {
+            return mapper.readValue(Path.of("config/unit-rules.yml").toFile(), UnitRulesConfig.class);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to load config/unit-rules.yml", e);
+        }
+    }
 
+    /**
+     * Loads and parses the external YAML configuration file ({@code config/container-rules.yml})
+     * into a {@link ContainerRulesConfig} instance.
+     *
+     * @return populated {@link ContainerRulesConfig} used to match packaging and counting units
+     */
+    @Provides
+    @Singleton
+    public ContainerRulesConfig provideContainerRulesConfig() {
+        ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
+        try {
+            return mapper.readValue(Path.of("config/container-rules.yml").toFile(), ContainerRulesConfig.class);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to load config/container-rules.yml", e);
+        }
+    }
+    
 }
 
 

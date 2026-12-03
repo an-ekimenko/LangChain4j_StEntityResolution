@@ -64,10 +64,16 @@ public class HibernateBatchExecutor {
             try (Session session = sessionFactory.openSession()) {
                 tx = session.beginTransaction();
                 for (int i = 0; i < entities.size(); i++) {
+                	/* Copies fields from the managed entity into the session cache and marks it as modified (dirty).
+                	 * Or places the entity in the session cache as a new one (INSERT).
+                	 */
                     session.merge(entities.get(i));
                     if ((i + 1) % DEFAULT_BATCH_SIZE == 0) {
-                        session.flush();
-                        session.clear();
+                    	/* Synchronizes the session cache with the database.
+                    	 * DEFAULT_BATCH_SIZE records will be sent to the database’s temporary transaction log but 
+                    	 * will not be committed. 
+                    	 */
+                        session.flush(); // Completely clears the first-level cache (unbinds all objects from the session)
                     }
                 }
                 tx.commit();
@@ -99,7 +105,8 @@ public class HibernateBatchExecutor {
 
         while (true) {
             try {
-                return action.get();
+            	// Executes the DB action passed as Supplier<T> 
+            	return action.get();
             } catch (Exception ex) {
                 // Fail fast: parsing and invalid argument errors cannot be resolved by retrying DB queries
                 if (ex instanceof IllegalArgumentException || ex instanceof java.time.format.DateTimeParseException) {

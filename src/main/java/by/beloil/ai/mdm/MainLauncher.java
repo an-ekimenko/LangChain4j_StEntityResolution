@@ -3,6 +3,7 @@ package by.beloil.ai.mdm;
 import by.beloil.ai.mdm.config.AIProxyModule;
 import by.beloil.ai.mdm.config.AppConfig;
 import by.beloil.ai.mdm.service.EntityResolutionPipeline;
+import by.beloil.ai.mdm.service.UnknownRulesCollector;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.google.inject.Guice;
@@ -11,6 +12,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.hibernate.SessionFactory;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
@@ -33,6 +35,7 @@ public class MainLauncher {
     public static void main(String[] args) {
         long startTime = System.currentTimeMillis();
         SessionFactory sessionFactory = null;
+        UnknownRulesCollector rulesCollector = null;
         int processedCount = 0;
         String status = "SUCCESS";
         String errorMessage = null;
@@ -41,6 +44,7 @@ public class MainLauncher {
             Injector injector = Guice.createInjector(new AIProxyModule());
             AppConfig config = injector.getInstance(AppConfig.class);
             sessionFactory = injector.getInstance(SessionFactory.class);
+            rulesCollector = injector.getInstance(UnknownRulesCollector.class);
             EntityResolutionPipeline pipeline = injector.getInstance(EntityResolutionPipeline.class);
 
             // Resolve the target database view based on the optional 'fsv' (full source view) CLI flag
@@ -61,6 +65,13 @@ public class MainLauncher {
             errorMessage = e.getMessage();
             log.error("Critical error during Entity Resolution execution", e);
         } finally {
+            if (rulesCollector != null) {
+                String logDir = System.getProperty("log.dir", "logs");
+                /* Dump collected unknown unit and container candidates sorted by frequency
+                 * into ready-to-review YAML templates (unit-rules-candidates.yml, container-rules-candidates.yml).
+                 */
+                rulesCollector.exportAllTemplates(Path.of(logDir));
+            }
             if (sessionFactory != null && !sessionFactory.isClosed()) {
                 sessionFactory.close();
             }
@@ -72,7 +83,6 @@ public class MainLauncher {
         } else {
             System.exit(0);
         }
-
     }
 
     /**

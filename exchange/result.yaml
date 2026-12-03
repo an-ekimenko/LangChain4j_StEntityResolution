@@ -1,6 +1,5 @@
 ---
-status: "FAILED"
-timestamp: "2026-11-27T15:38:51.0014951"
-records_upserted: 0
-duration_ms: 568334
-error: "java.net.ConnectException"
+status: "SUCCESS"
+timestamp: "2026-12-03T12:29:03.2162993"
+records_upserted: 166175
+duration_ms: 2062425

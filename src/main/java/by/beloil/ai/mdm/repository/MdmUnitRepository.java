@@ -18,7 +18,7 @@ import java.util.Objects;
 
 /**
  * Repository responsible for reading and persisting Master Data Management (MDM)
- * unit normalization rules and resolved wholesale goods space type overrides.
+ * unit normalization rules and resolved units of measurement overrides.
  */
 @RequiredArgsConstructor(onConstructor_ = @Inject)
 public class MdmUnitRepository {
@@ -33,7 +33,11 @@ public class MdmUnitRepository {
      */
     public List<UnitDictionaryEntity> loadAllDictionaryEntries() {
         return dbExecutor.executeRead("loadAllDictionaryEntries", session ->
+                // Translates the HQL query (FROM UnitDictionaryEntity) into a standard SQL query.        
                 session.createQuery("FROM UnitDictionaryEntity", UnitDictionaryEntity.class)
+                       /* Starts executing the generated query in the database and returns the 
+                        * result as a List<UnitDictionaryEntity>.
+                        */
                        .getResultList()
         );
     }

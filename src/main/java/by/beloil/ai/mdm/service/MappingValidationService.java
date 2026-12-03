@@ -1,14 +1,17 @@
 package by.beloil.ai.mdm.service;
 
+import by.beloil.ai.mdm.config.ContainerRulesConfig;
+import by.beloil.ai.mdm.config.UnitRulesConfig;
 import by.beloil.ai.mdm.model.DictionaryStatus;
 import by.beloil.ai.mdm.model.UnitDictionaryEntity;
 import by.beloil.ai.mdm.model.VerificationVerdict;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.text.similarity.JaroWinklerSimilarity;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -20,45 +23,74 @@ import java.util.regex.Pattern;
  * before persisting them to the MDM dictionary.
  * <p>
  * Combines fast deterministic heuristics (exact match bypass, unauthorized Latin script detection,
- * forbidden token checks, length inflation bounds, Jaro-Winkler lexical similarity) with an isolated
+ * forbidden token checks, scale multiplier protection, Jaro-Winkler lexical similarity) with an isolated
  * LLM-as-a-Judge verification step ({@link UnitVerifierAgent}), routing suspicious or failed mappings
  * to a quarantine state ({@link DictionaryStatus#NEEDS_REVIEW}).
  */
 @Slf4j
 @Singleton
-@RequiredArgsConstructor(onConstructor_ = @Inject)
 public class MappingValidationService {
 
+    // External LLM/AI agent used for semantic verification of ambiguous unit matches
     private final UnitVerifierAgent verifierAgent;
+
+    // --- Fast lookup & disambiguation helpers ---
+
+    // Recognized short canonical symbols for O(1) exact lookup (e.g., "шт", "кг", "л", "м", "мм", "м3").
+    private final Set<String> standardShortUnits;
+
+    // Single-letter unit rules (e.g., "л", "м") to prevent false prefix matches on full words like "лист" or "металл".
+    private final Map<String, UnitRulesConfig.RuleEntry> singleLetterUnitRules;
+
+    // Fuzzy string matcher used to recognize units with minor typos (e.g., matching "каниста" to "канистра").
     private final JaroWinklerSimilarity jaroWinkler = new JaroWinklerSimilarity();
+
 
     // Precompiled pattern for detecting Latin characters
     private static final Pattern LATIN_PATTERN = Pattern.compile(".*[a-zA-Z]+.*");
 
-    // Standard well-known unit abbreviations where low lexical similarity is acceptable (e.g., "штука" -> "шт")
-    private static final Set<String> STANDARD_SHORT_UNITS = Set.of(
-            "кг", "г", "т", "л", "мл", "шт", "м", "см", "мм", 
-            "м2", "м3", "упаковка", "пачка", "рулон", "комплект",
-            "пара", "банка", "бочка","ведро", "канистра", "набор",
-            "п.м.", "бутылка", "баллон"
-    );
-    
-    // Strict whitelist of allowed raw source terms for single-letter canonical units (л, м, г, т)
-    private static final Map<String, Set<String>> SINGLE_LETTER_WHITELIST = Map.of(
-            "л", Set.of("л", "л.", "литр", "литра", "литров", "литры"),
-            "м", Set.of("м", "м.", "метр", "метра", "метров", "метры", "погонный метр", "пог. м", "п.м", "п.м."),
-            "г", Set.of("г", "г.", "гр", "гр.", "грамм", "грамма", "граммов", "граммы"),
-            "т", Set.of("т", "т.", "тонна", "тонны", "тонн")
-    );
-    
+
     // Disallowed placeholder or refusal tokens that indicate LLM hallucinations
     private static final Set<String> FORBIDDEN_TOKENS = Set.of(
             "null", "unknown", "неизвестно", "ошибка", "error", "n/a"
     );
 
     // Scale multipliers that must never be dropped or altered
-    private static final java.util.List<String> SCALE_MULTIPLIERS = java.util.List.of("тыс", "млн", "млрд");
+    private static final List<String> SCALE_MULTIPLIERS = List.of("тыс", "млн", "млрд");
 
+    @Inject
+    public MappingValidationService(
+            UnitVerifierAgent verifierAgent,
+            UnitRulesConfig unitConfig,
+            ContainerRulesConfig containerConfig) {
+        this.verifierAgent = verifierAgent;
+
+        // Merges all canonical names from unit-rules.yml and container-rules.yml (e.g., "кг", "м3", "канистра")
+        Set<String> mergedUnits = new HashSet<>();
+
+        // Maps single-letter canonical units to their rules from unit-rules.yml
+        // (e.g., "м" -> RuleEntry("м", "метр", ["м", "м."]), "л" -> RuleEntry("л", "литр", ["л", "л."]))
+        Map<String, UnitRulesConfig.RuleEntry> singleLetters = new HashMap<>();
+
+        // Extract canonical measurement units and index single-letter ones separately
+        for (UnitRulesConfig.RuleEntry rule : unitConfig.unitRules()) {
+            String canonical = rule.canonical().toLowerCase(Locale.ROOT);
+            mergedUnits.add(canonical);
+            if (canonical.length() == 1) {
+                singleLetters.put(canonical, rule);
+            }
+        }
+
+        // Extract canonical container/packaging names
+        for (UnitRulesConfig.RuleEntry rule : containerConfig.containerRules()) {
+            mergedUnits.add(rule.canonical().toLowerCase(Locale.ROOT));
+        }
+
+        this.standardShortUnits = Set.copyOf(mergedUnits);
+        this.singleLetterUnitRules = Map.copyOf(singleLetters);
+    }
+
+    
     /**
      * Validates a proposed raw-to-canonical unit mapping and constructs a {@link UnitDictionaryEntity}
      * with an appropriate lifecycle status ({@code AUTO_VERIFIED} or {@code NEEDS_REVIEW}) and audit reason.
@@ -81,8 +113,8 @@ public class MappingValidationService {
         if (LATIN_PATTERN.matcher(cleanCanonical).matches() && !LATIN_PATTERN.matcher(cleanDirty).matches()) {
             return quarantine(cleanDirty, cleanCanonical, "Unexpected Latin characters generated for Cyrillic input");
         }
-
-        // 3. Check for forbidden placeholder words or refusal hallucinations
+        
+        // 3. Check for forbidden placeholder words or refusal hallucinations (e.g., "б/у" -> "неизвестно" or "null")
         String lowerDirty = cleanDirty.toLowerCase(Locale.ROOT);
         String lowerCanonical = cleanCanonical.toLowerCase(Locale.ROOT);
         for (String forbidden : FORBIDDEN_TOKENS) {
@@ -90,7 +122,7 @@ public class MappingValidationService {
                 return quarantine(cleanDirty, cleanCanonical, "Forbidden token detected: " + forbidden);
             }
         }
-
+        
         // 4. Guard against dropping or altering scale multipliers (e.g., "тыс.шт." -> "шт", "млн. руб" -> "руб")
         for (String multiplier : SCALE_MULTIPLIERS) {
             if (lowerDirty.contains(multiplier) != lowerCanonical.contains(multiplier)) {
@@ -99,30 +131,32 @@ public class MappingValidationService {
             }
         }
 
-        // 5. Guard against abnormal length inflation of the canonical designation
-        if (cleanCanonical.length() > cleanDirty.length() + 6) {
-            return quarantine(cleanDirty, cleanCanonical,
-                    String.format("Canonical length (%d) exceeds dirty length (%d) + 6", cleanCanonical.length(), cleanDirty.length()));
-        }
-
-        // 6. Lexical similarity check (Jaro-Winkler Similarity)
+        // 5. Lexical similarity check (e.g., blocks "рулон" -> "коробка", but allows "штука" -> "шт" via standardShortUnits)
         double similarity = computeNormalizedSimilarity(cleanDirty, cleanCanonical);
-        boolean isBasicShortUnit = STANDARD_SHORT_UNITS.contains(lowerCanonical);
+        boolean isBasicShortUnit = standardShortUnits.contains(lowerCanonical);
         if (!isBasicShortUnit && similarity < 0.72) {
             return quarantine(cleanDirty, cleanCanonical,
                     String.format(Locale.ROOT, "Low lexical similarity (Jaro-Winkler = %.2f < 0.72)", similarity));
         }
 
-        // 7. Guard against erroneously collapsing full words (e.g., "лист", "лента", "мешок") into a single-letter unit ("л", "м")
-        if (cleanCanonical.length() == 1 && SINGLE_LETTER_WHITELIST.containsKey(lowerCanonical)) {
-            Set<String> allowedSources = SINGLE_LETTER_WHITELIST.get(lowerCanonical);
-            if (!allowedSources.contains(lowerDirty)) {
+        // 6. Guard against erroneously collapsing full words (e.g., "лист" into a single-letter unit "л")
+        if (cleanCanonical.length() == 1 && singleLetterUnitRules.containsKey(lowerCanonical)) {
+            // Example rule: RuleEntry("л", "литр", ["л"])
+            UnitRulesConfig.RuleEntry rule = singleLetterUnitRules.get(lowerCanonical);
+            String normalizedSource = lowerDirty.replace(".", " ").trim().replaceAll("\\s+", " ");
+
+            boolean isAllowed = (!rule.stem().isEmpty() && normalizedSource.startsWith(rule.stem())) // "лист" does not start with "литр"
+                    || rule.aliases().contains(normalizedSource);                                   // ["л"] does not contain "лист"
+
+            if (!isAllowed) { // Guard triggered: quarantine the unverified mapping
                 return quarantine(cleanDirty, cleanCanonical,
                         String.format("Blocked unverified collapse into single-letter unit '%s'", cleanCanonical));
             }
         }
 
-        // 8. Isolated semantic audit via LLM-as-a-Judge (invoked only for non-trivial substitutions)
+        /* 7. Isolated semantic audit via LLM-as-a-Judge for non-trivial substitutions 
+         * (e.g., verifying "кубический метр" -> "м3" or "пог. м" -> "м")
+         */
         try {
             VerificationVerdict verdict = verifierAgent.verifyPair(cleanDirty, cleanCanonical);
             if (verdict == null || !verdict.isValid()) {
@@ -140,7 +174,6 @@ public class MappingValidationService {
             return quarantine(cleanDirty, cleanCanonical, "LLM Judge timeout/error: " + truncate(ex.getMessage(), 200));
         }
     }
-
 
     /**
      * Computes Jaro-Winkler lexical similarity between two unit strings after stripping periods
@@ -170,6 +203,7 @@ public class MappingValidationService {
         log.warn("Mapping rule quarantined (NEEDS_REVIEW): '{}' -> '{}'. Reason: {}", dirty, canonical, reason);
         return new UnitDictionaryEntity(dirty, canonical, DictionaryStatus.NEEDS_REVIEW, truncate(reason, 255));
     }
+
 
     /**
      * Truncates a string to fit within a maximum database column length, appending an ellipsis if shortened.
