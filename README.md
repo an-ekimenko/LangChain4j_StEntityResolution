@@ -2,14 +2,14 @@
 
 **An enterprise-grade, deterministic-guarded AI integration service for automated Master Data Management (MDM) entity resolution, powered by Java 17, LangChain4j, local LLM inference (Ollama), and Google Guice 7.**
 
-The service resolves and normalizes unstandardized units of measurement (`st_Name`) coming from volatile 1C ERP staging layers into canonical MDM standards for **SAP BW/4HANA** analytics, utilizing incremental dictionary caching, structured JSON outputs (`qwen2.5:7b`), and a non-destructive delta-override pattern.
+The service resolves and normalizes unstandardized units of measurement coming from volatile 1C ERP staging layers into canonical MDM standards for **SAP BW/4HANA** analytics, utilizing incremental dictionary caching, structured JSON outputs (`qwen2.5:7b`), and a non-destructive delta-override pattern.
 
 ---
 
 ## 🎯 Business Context & Data Flow Architecture
 
 ### The Problem
-Legacy ERP systems (1C) periodically overwrite staging tables (`GoodsWholesale` and `SpaceType`) every few hours, wiping out any manual or script-based fixes. Meanwhile, unstandardized text variants (`"кг"`, `"кг."`, `"шт."`, `"штука"`, `"канистра 4,5 л"`, `"канистра 4.5л"`) fragment analytical reporting in **SAP BW/4HANA**.
+Legacy ERP systems (1C) periodically overwrite staging tables (`GoodsWholesale` and `SpaceType`) every few hours, wiping out any manual or script-based fixes. Meanwhile, unstandardized text variants (`"к-т"`, `"туб. 15 мл"`, `"т.штук"`, `"пг/метр"`, `"кан. 4,5 л"`, `"бочк. 200л"`) fragment analytical reporting in **SAP BW/4HANA**.
 
 ### The Solution: Non-Destructive Enrichment Layer
 
@@ -52,7 +52,6 @@ Instead of mutating volatile staging tables, this service maintains a lightweigh
 
 ### Core Storage Entities
 * **`MDM_Unit_Dictionary`:** Caches normalization rules to minimize LLM inference calls.
-* **`GoodsWholesale_AISpaceType`:** Manages record overrides and parses SAP BW dates into standard SQL datetime formats.
 
 ---
 
@@ -62,15 +61,15 @@ Instead of mutating volatile staging tables, this service maintains a lightweigh
 - **Deterministic Composite Guardrails & Externalized Rules (`NumericGuardrail`):**
   - **External YAML Rule Engines:** Moves units and alias dictionaries to `config/unit-rules.yml` and `config/container-rules.yml` for updates without recompilation.
   - **Composite Signature & Canonical Enforcement:** Uses structural signatures (`[scale_multiplier]:[container_anchor]:[standalone_unit]#[number:normalized_unit]`) to prevent collisions and enforce canonical names for tokens and compound expressions.
-  - **Typo-Tolerant Container Matching:** Uses Levenshtein distance and a Jaro-Winkler similarity threshold (`>= 0.90` for words ≥ 5 chars) to fix misspelled packaging tokens while avoiding short-word false positives.
-  - **Automated Rule Discovery (`UnknownRulesCollector`):** Logs unrecognized units to `logs/unknown-units.log` and generates frequency-sorted YAML templates for review and integration.
-- **Multi-Stage Mapping Verification (`MappingValidationService`):**
-  - **Config-Driven Single-Letter & Canonical Protection:** Dynamically loads canonical unit/container registries (`standardShortUnits`) and single-letter rules (`"л"`, `"м"`, `"г"`, `"т"`) from `config/unit-rules.yml` and `config/container-rules.yml`. Preserves scale multipliers (`тыс`, `млн`, `млрд`) and blocks unverified prefix collapses of full words (e.g., preventing `"лист"` from collapsing into `"л"`) by verifying stems and exact aliases.
+  - **Typo-Tolerant Container Matching:** Combines Levenshtein edit distance (e.g., `"канстра"` &rarr; `"канистра"`) and a Jaro-Winkler similarity threshold (`>= 0.90` for words &ge; 5 chars, e.g., `"боччка"` &rarr; `"бочка"`) to repair misspelled packaging tokens while preventing false positives on short words.
+  - **Automated Rule Discovery (`UnknownRulesCollector`):** Tracks unrecognized measurement units and container tokens in real time (`logs/unknown-units.log`) and generates frequency-ranked YAML templates (`logs/unit-rules-candidates.yml` and `logs/container-rules-candidates.yml`) formatted for direct insertion into production configs.
+  - **Multi-Stage Mapping Verification (`MappingValidationService`):**
+  - **Config-Driven Canonical, Numeric & Single-Letter Protection:** Loads the full unit and container registries (`standardShortUnits`) from `config/unit-rules.yml` and `config/container-rules.yml`, automatically filtering single-character unit rules (`canonical.length() == 1`) from `unit-rules.yml` into a strict whitelist (`singleLetterUnitRules`). Preserves scale multipliers (`тыс`, `млн`, `млрд`) and exact numeric quantities (blocking drops like `"штука 180 грамм"` &rarr; `"шт"`), while preventing unverified collapses of full words into single-letter units (e.g., `"лист"` &rarr; `"л"`) via stem and alias checks.
   - **Lexical & Script Auditing:** Prevents unauthorized Latin-Cyrillic substitution (`"компл"` ≠ `"comp"`), limits length inflation, and scores string similarity via `JaroWinklerSimilarity`.
-  - **LLM-as-a-Judge (`UnitVerifierAgent`):** Executes secondary AI checks on non-trivial substitutions (`DirtyName != CanonicalName`) to confirm semantic equivalence.
+  - **LLM-as-a-Judge (`UnitVerifierAgent`):** Executes secondary AI checks on non-trivial substitutions (`DirtyName != CanonicalName`) to confirm semantic, dimensional, and packaging equivalence (e.g., approving `"погонный метр"` &rarr; `"м"` and `"туб 400 гр"` &rarr; `"туб 400 г"`, while rejecting `"туб 400 мл"` &rarr; `"туб 400 г"` or `"канистра 20 л"` &rarr; `"бочка 20 л"`).
 
-* **CPU-Optimized Inference & Batch Checkpointing:** Uses native Ollama JSON mode (`.format("json")`, `temperature = 0.0`), dynamic context filtering (`relevantCanonicals`), and incremental batch persistence (`batch_size: 5`) for fault-tolerant recovery.
-* **Idempotent Delta Persistence & Resilience:** Performs pre-persistence `LEFT JOIN` delta checks backed by `HibernateBatchExecutor` with exponential backoff and jitter.
+* **CPU-Optimized Inference & Resilient Batch Checkpointing:** Uses native Ollama JSON mode (`.format("json")`, `temperature = 0.0`), dynamic context filtering (`relevantCanonicals`), and small LLM inference batches (`batch_size: 5`). To prevent data loss on unexpected failures, normalized mappings are physically persisted into `MDM_Unit_Dictionary` in incremental checkpoints of 50 records via `HibernateBatchExecutor` (backed by exponential backoff with jitter).
+
 * **Shared-Dependency Deployment Topology:** Offloads third-party JARs to `../dependencies/` and generates YAML execution receipts (`exchange/result.yaml`).
 
 ---
