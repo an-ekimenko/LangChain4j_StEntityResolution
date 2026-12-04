@@ -57,19 +57,17 @@ Instead of mutating volatile staging tables, this service maintains a lightweigh
 
 ## 🛡️ Key Engineering Features
 
-* **Incremental Dictionary Caching & Quarantine (`MDM_Unit_Dictionary`):** Deduplicates units before LLM inference, isolating unverified mappings into a `NEEDS_REVIEW` quarantine state with `ValidationReason` audit logs.
-- **Deterministic Composite Guardrails & Externalized Rules (`NumericGuardrail`):**
-  - **External YAML Rule Engines:** Moves units and alias dictionaries to `config/unit-rules.yml` and `config/container-rules.yml` for updates without recompilation.
-  - **Composite Signature & Canonical Enforcement:** Uses structural signatures (`[scale_multiplier]:[container_anchor]:[standalone_unit]#[number:normalized_unit]`) to prevent collisions and enforce canonical names for tokens and compound expressions.
+* **Incremental Dictionary Caching & Governance Lifecycle (`MDM_Unit_Dictionary`):** Deduplicates units before LLM inference and manages mappings through a 4-state `DictionaryStatus` lifecycle with `ValidationReason` audit logs: active normalization states (`AUTO_VERIFIED`, manually `APPROVED`), a quarantine state (`NEEDS_REVIEW`), and excluded mappings (`REJECTED`).
+* **Deterministic Composite Guardrails & Externalized Rules (`NumericGuardrail`):**
+  - **External YAML Rule Engines:** Moves measurement unit and container dictionaries to `config/unit-rules.yml` and `config/container-rules.yml` for updates without recompilation.
+  - **Composite Signature & Canonical Enforcement:** Uses structural signatures (`[scale_multiplier]:[container_anchor]:[standalone_unit]#[number:normalized_unit]`) to prevent collisions and enforce canonical names for standalone tokens and compound expressions.
   - **Typo-Tolerant Container Matching:** Combines Levenshtein edit distance (e.g., `"канстра"` &rarr; `"канистра"`) and a Jaro-Winkler similarity threshold (`>= 0.90` for words &ge; 5 chars, e.g., `"боччка"` &rarr; `"бочка"`) to repair misspelled packaging tokens while preventing false positives on short words.
   - **Automated Rule Discovery (`UnknownRulesCollector`):** Tracks unrecognized measurement units and container tokens in real time (`logs/unknown-units.log`) and generates frequency-ranked YAML templates (`logs/unit-rules-candidates.yml` and `logs/container-rules-candidates.yml`) formatted for direct insertion into production configs.
-  - **Multi-Stage Mapping Verification (`MappingValidationService`):**
+* **Multi-Stage Mapping Verification (`MappingValidationService`):**
   - **Config-Driven Canonical, Numeric & Single-Letter Protection:** Loads the full unit and container registries (`standardShortUnits`) from `config/unit-rules.yml` and `config/container-rules.yml`, automatically filtering single-character unit rules (`canonical.length() == 1`) from `unit-rules.yml` into a strict whitelist (`singleLetterUnitRules`). Preserves scale multipliers (`тыс`, `млн`, `млрд`) and exact numeric quantities (blocking drops like `"штука 180 грамм"` &rarr; `"шт"`), while preventing unverified collapses of full words into single-letter units (e.g., `"лист"` &rarr; `"л"`) via stem and alias checks.
-  - **Lexical & Script Auditing:** Prevents unauthorized Latin-Cyrillic substitution (`"компл"` ≠ `"comp"`), limits length inflation, and scores string similarity via `JaroWinklerSimilarity`.
+  - **Lexical & Script Auditing:** Prevents unauthorized Latin-Cyrillic substitution (`"компл"` ≠ `"comp"`) and scores string similarity via `JaroWinklerSimilarity`.
   - **LLM-as-a-Judge (`UnitVerifierAgent`):** Executes secondary AI checks on non-trivial substitutions (`DirtyName != CanonicalName`) to confirm semantic, dimensional, and packaging equivalence (e.g., approving `"погонный метр"` &rarr; `"м"` and `"туб 400 гр"` &rarr; `"туб 400 г"`, while rejecting `"туб 400 мл"` &rarr; `"туб 400 г"` or `"канистра 20 л"` &rarr; `"бочка 20 л"`).
-
 * **CPU-Optimized Inference & Resilient Batch Checkpointing:** Uses native Ollama JSON mode (`.format("json")`, `temperature = 0.0`), dynamic context filtering (`relevantCanonicals`), and small LLM inference batches (`batch_size: 5`). To prevent data loss on unexpected failures, normalized mappings are physically persisted into `MDM_Unit_Dictionary` in incremental checkpoints of 50 records via `HibernateBatchExecutor` (backed by exponential backoff with jitter).
-
 * **Shared-Dependency Deployment Topology:** Offloads third-party JARs to `../dependencies/` and generates YAML execution receipts (`exchange/result.yaml`).
 
 ---
