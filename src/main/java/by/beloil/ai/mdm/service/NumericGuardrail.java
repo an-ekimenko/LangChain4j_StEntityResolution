@@ -116,10 +116,33 @@ public class NumericGuardrail {
      * Audits raw LLM unit groups, splitting mismatched variants into strict signature buckets
      * and falling back to the safest variant if the proposed canonical name distorts the signature.
      *
-     * @param rawGroups list of unit groups returned by the LLM
+     * @param rawGroups raw unit groups returned by the LLM, where the model has combined strings it considers similar
+     *                  (e.g., {@code new UnitGroup("канистра", List.of("канистра 5 л", "кан. 5л", "канистра 20 л", "бочка 20 л"))})
      * @return validated list of safe, consistent {@link UnitGroup} instances
      */
     public List<UnitGroup> validateAndSplit(List<UnitGroup> rawGroups) {
+        /*
+         * Example of splitting a mixed LLM group:
+         * Input variants: ["канистра 5 л", "кан. 5л", "канистра 20 л", "бочка 20 л", "тыс. шт.", "шт."]
+         * Resulting signature buckets:
+         *  1. bucket :канистра:#5:л  -> ["канистра 5 л", "кан. 5л"] (merged: container and volume match)
+         *  2. bucket :канистра:#20:л -> ["канистра 20 л"]           (separated: different number 20 != 5)
+         *  3. bucket :бочка:#20:л    -> ["бочка 20 л"]              (separated: different container бочка != канистра)
+         *  4. bucket тыс::шт#        -> ["тыс. шт."]                (separated: scale multiplier тыс)
+         *  5. bucket ::шт#           -> ["шт."]                     (separated: no scale multiplier)
+         *
+         * Examples of falling back to the safest variant when canonicalName distorts the signature:
+         *  1. Loss of volume/number: variants = ["канистра 5 л", "кан. 5л"] (bucket signature = ":канистра:#5:л"),
+         *     but proposed canonicalName = "канистра" (signature = ":канистра:#", LLM dropped "5 л").
+         *     Fallback: selects the shortest variant (pickSafestCanonical -> "кан. 5л")
+         *     and normalizes it via YAML rules (enforceRuleCanonical -> "канистра 5л").
+         *  2. Loss of scale multiplier: variants = ["тыс. шт.", "тыс. штук"] (bucket signature = "тыс::шт#"),
+         *     but proposed canonicalName = "шт" (signature = "::шт#", LLM dropped "тыс").
+         *     Fallback: selects the shortest variant -> "тыс. шт.".
+         *  3. After splitting a mixed group: variants = ["канистра 5 л", "бочка 20 л"] with canonicalName = "канистра 5 л".
+         *     Problem: for the second bucket ["бочка 20 л"], the name "канистра 5 л" does not match.
+         *     Fallback: for the second bucket, its own safe variant is taken -> "бочка 20 л".
+         */
         List<UnitGroup> safeGroups = new ArrayList<>();
 
         for (UnitGroup group : rawGroups) {
@@ -146,15 +169,15 @@ public class NumericGuardrail {
                 String canonicalSignature = buildFullSignature(proposedCanonical);
 
                 if (proposedCanonical.isEmpty() || !expectedSignature.equals(canonicalSignature)) {
-                    /* Case 1: Signature mismatch — e.g., LLM proposed "канистра" (":канистра:#") for 
+                    /* Case 1: Signature mismatch — e.g., LLM proposed "канистра" (":канистра:#") for
                      * ["канистра 5 л", "кан. 5л"] (":канистра:#5:л")
                      */
-                	String fallbackCanonical = enforceRuleCanonical(pickSafestCanonical(validVariants));
+                    String fallbackCanonical = enforceRuleCanonical(pickSafestCanonical(validVariants));
                     log.warn("Guardrail adjusted canonical name: '{}' -> '{}' for variants {}",
                             proposedCanonical, fallbackCanonical, validVariants);
                     safeGroups.add(new UnitGroup(fallbackCanonical, validVariants));
                 } else {
-                    /* Case 2: Signature matches, but formatting may differ from YAML rules — e.g., 
+                    /* Case 2: Signature matches, but formatting may differ from YAML rules — e.g.,
                      * "шт." -> "шт", "кан." -> "канистра"
                      */
                     String enforcedCanonical = enforceRuleCanonical(proposedCanonical);
@@ -165,10 +188,10 @@ public class NumericGuardrail {
                     safeGroups.add(new UnitGroup(enforcedCanonical, validVariants));
                 }
             }
-
         }
         return safeGroups;
     }
+
 
     // ==================== SIGNATURE & CANONICALIZATION ====================
 
@@ -267,40 +290,73 @@ public class NumericGuardrail {
                 standaloneUnit = resolveByRules(words, unitRules, "");
             }
         }
+        
+        
         return scalePrefix + ":" + containerAnchor + ":" + standaloneUnit + "#" + String.join(",", numTokens);
     }
      
     /**
-     * If {@code proposedCanonical} consists solely of a single known container or measurement unit
-     * (without numbers or scale multipliers), enforces the exact canonical name from YAML rules
-     * (e.g., "бан" -> "банка", "кан." -> "канистра", "шт." -> "шт", "куб. м" -> "м3").
+     * Enforces canonical names from YAML rules on {@code proposedCanonical}:
+     * 1. Replaces standalone containers/units (e.g., "бан" -> "банка", "к-т" -> "комплект", "куб. м" -> "м3").
+     * 2. Replaces container abbreviations or typos inside compound expressions
+     *    (e.g., "бочкка 205 л" -> "бочка 205 л", "туб 100 мл" -> "туба 100 мл", "порц 2/50 г" -> "порция 2/50 г").
      */
     private String enforceRuleCanonical(String proposedCanonical) {
-        String normalized = normalizeUnitSpacing(proposedCanonical.toLowerCase(Locale.ROOT));
-        if (normalized.isEmpty() || normalized.matches(".\\d.*")) {
+        if (proposedCanonical == null || proposedCanonical.isBlank()) {
             return proposedCanonical;
         }
-        // Do not override if a scale multiplier is present (e.g., "тыс. шт")
-        String[] words = WORD_SPLIT_PATTERN.split(normalized);
-        for (String word : words) {
-             if (SCALE_PREFIX_MAP.get(word) != null) {
-                 return proposedCanonical;
-             }
-        }
-        // 1. Check standalone container rule (only if the entire phrase is a single token matching the rule)
-        if (words.length == 1 && !words[0].isEmpty()) {
-            String canonicalContainer = resolveByRules(new String[]{words[0]}, containerRules, null);
+        String lower = proposedCanonical.toLowerCase(Locale.ROOT).trim();
+        String normalized = normalizeUnitSpacing(lower);
+
+        // 1. Standalone container or unit match (no digits present)
+        if (!normalized.matches(".*\\d.*")) {
+            // Check exact container rules (handles hyphenated aliases like "к-т" -> "комплект")
+            String canonicalContainer = resolveByRules(new String[]{normalized}, containerRules, null);
             if (canonicalContainer != null) {
                 return canonicalContainer;
             }
+            // Check fuzzy container match for standalone typos (e.g., "бочкка" -> "бочка")
+            String fuzzyContainer = resolveContainerFuzzy(WORD_SPLIT_PATTERN.split(normalized));
+            if (!fuzzyContainer.isEmpty()) {
+                return fuzzyContainer;
+            }
+            // Check standalone measurement unit match (excluding scale multipliers like "тыс. шт")
+            String[] words = WORD_SPLIT_PATTERN.split(normalized);
+            boolean hasScale = Arrays.stream(words).anyMatch(w -> !resolveScaleMultiplier(w).isEmpty());
+            if (!hasScale) {
+                String canonicalUnit = resolveByRules(new String[]{normalized}, unitRules, null);
+                if (canonicalUnit != null) {
+                    return canonicalUnit;
+                }
+            }
+            return proposedCanonical;
         }
-        // 2. Check standalone measurement unit rule (supports multi-word units like "куб м" -> "м3")
-        String canonicalUnit = resolveByRules(new String[]{normalized}, unitRules, null);
-        if (canonicalUnit != null) {
-            return canonicalUnit;
+
+        // 2. Compound expression with numbers (e.g., "бочкка 205 л", "туб 100 мл", "порц 2/50 г"):
+        // Replace the leading container word if it matches containerRules or fuzzy typo threshold
+        String[] spaceTokens = proposedCanonical.trim().split("\\s+", 2);
+        String firstWordRaw = spaceTokens[0].toLowerCase(Locale.ROOT).replace(".", "");
+        String firstWordClean = WORD_SPLIT_PATTERN.matcher(firstWordRaw).replaceAll("");
+
+        if (!firstWordClean.isEmpty()) {
+            // Try preserving hyphens first (e.g., "к-т"), then fallback to stripped word
+            String matchedContainer = resolveByRules(new String[]{firstWordRaw, firstWordClean}, containerRules, null);
+            if (matchedContainer == null) {
+                String fuzzyMatch = resolveContainerFuzzy(new String[]{firstWordClean});
+                if (!fuzzyMatch.isEmpty()) {
+                    matchedContainer = fuzzyMatch;
+                }
+            }
+            if (matchedContainer != null && !matchedContainer.equalsIgnoreCase(spaceTokens[0])) {
+                return spaceTokens.length > 1
+                        ? matchedContainer + " " + spaceTokens[1]
+                        : matchedContainer;
+            }
         }
+
         return proposedCanonical;
     }
+
     
     // ==================== RULE MATCHING & HELPERS ====================
     /**
@@ -387,31 +443,44 @@ public class NumericGuardrail {
        
        /**
         * Converts YAML configuration entries into internal {@link StemRule} objects.
-        * For example: RuleEntry("м3", "кубометр", ["м3", "м³", "куб м"]) -> StemRule("м3", "кубометр", String[]{"м3", "м³", "куб м"})
+        * <pre>{@code
+        * RuleEntry("м3", "кубометр", ["м3", "м³", "куб м"]) ->
+        *     StemRule(
+        *         "м3",                         // canonical name
+        *         "кубометр",                   // stem
+        *         String[]{"м3", "м³", "куб м"} // aliases
+        *     )
+        * }</pre>
         */
-        private static List toStemRules(List<UnitRulesConfig.RuleEntry> entries) {
-          return entries.stream().map(entry -> new StemRule(
-                            entry.canonical(),
-                            entry.stem(),
-                            entry.aliases().toArray(String[]::new)
-                            ))
-                            .toList();
-        }
-        
-        // ==================== NESTED TYPES ====================
-        /**
-         * Rule matching either a word stem prefix (covering all Russian inflections, e.g., "банки" -> "банк")
-         * or an exact normalized alias (e.g., "бан").
-         */
-        private record StemRule(String canonical, String stemPrefix, Set exactAliases) {
-          StemRule(String canonical, String stemPrefix, String... aliases) {
-                   this(canonical, stemPrefix, Set.of(aliases));
-          }
-          boolean matches(String token) {
-            return (stemPrefix != null && 
-            		!stemPrefix.isEmpty() && 
-            		token.startsWith(stemPrefix)
-            	   ) || exactAliases.contains(token);
-          }
+       private static List<StemRule> toStemRules(List<UnitRulesConfig.RuleEntry> entries) {
+           return entries.stream()
+                   .map(entry -> new StemRule(
+                           entry.canonical(),
+                           entry.stem(),
+                           entry.aliases().toArray(String[]::new)
+                   ))
+                   .toList();
        }
+
+        
+       // ==================== NESTED TYPES ====================
+
+       /**
+        * Rule matching either:
+        * <ul>
+        *     <li>A word stem prefix (covering all Russian inflections, e.g., {@code "банки"} &rarr; {@code "банк"})</li>
+        *     <li>An exact normalized alias (e.g., {@code "бан"})</li>
+        * </ul>
+        */
+       private record StemRule(String canonical, String stemPrefix, Set<String> exactAliases) {
+           StemRule(String canonical, String stemPrefix, String... aliases) {
+               this(canonical, stemPrefix, Set.of(aliases));
+           }
+
+           boolean matches(String token) {
+               return (stemPrefix != null && !stemPrefix.isEmpty() && token.startsWith(stemPrefix))
+                       || exactAliases.contains(token);
+           }
+       }
+
 }                            

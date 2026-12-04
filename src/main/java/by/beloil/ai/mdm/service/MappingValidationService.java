@@ -10,12 +10,16 @@ import com.google.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.text.similarity.JaroWinklerSimilarity;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
+
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -48,6 +52,8 @@ public class MappingValidationService {
 
     // Precompiled pattern for detecting Latin characters
     private static final Pattern LATIN_PATTERN = Pattern.compile(".*[a-zA-Z]+.*");
+    
+    private static final Pattern NUMBER_PATTERN = Pattern.compile("\\d+(?:[.,]\\d+)?");
 
 
     // Disallowed placeholder or refusal tokens that indicate LLM hallucinations
@@ -113,7 +119,7 @@ public class MappingValidationService {
         if (LATIN_PATTERN.matcher(cleanCanonical).matches() && !LATIN_PATTERN.matcher(cleanDirty).matches()) {
             return quarantine(cleanDirty, cleanCanonical, "Unexpected Latin characters generated for Cyrillic input");
         }
-        
+
         // 3. Check for forbidden placeholder words or refusal hallucinations (e.g., "б/у" -> "неизвестно" or "null")
         String lowerDirty = cleanDirty.toLowerCase(Locale.ROOT);
         String lowerCanonical = cleanCanonical.toLowerCase(Locale.ROOT);
@@ -122,13 +128,22 @@ public class MappingValidationService {
                 return quarantine(cleanDirty, cleanCanonical, "Forbidden token detected: " + forbidden);
             }
         }
-        
-        // 4. Guard against dropping or altering scale multipliers (e.g., "тыс.шт." -> "шт", "млн. руб" -> "руб")
+
+        // 4a. Guard against dropping or altering scale multipliers (e.g., "тыс.шт." -> "шт", "млн. руб" -> "руб")
         for (String multiplier : SCALE_MULTIPLIERS) {
             if (lowerDirty.contains(multiplier) != lowerCanonical.contains(multiplier)) {
                 return quarantine(cleanDirty, cleanCanonical,
                         String.format("Scale multiplier mismatch ('%s'): cannot drop or alter order of magnitude", multiplier));
             }
+        }
+
+        // 4b. Guard against dropping or altering numeric quantities (e.g., "штука 180 грамм" -> "шт", "канистра 20 л" -> "канистра")
+        String dirtyNumbers = extractNormalizedNumbers(lowerDirty);       // e.g., "канистра 4,5 л" -> "4.5"
+        String canonicalNumbers = extractNormalizedNumbers(lowerCanonical); // e.g., "канистра 4.5 л" -> "4.5"
+        if (!dirtyNumbers.equals(canonicalNumbers)) {
+            return quarantine(cleanDirty, cleanCanonical,
+                    String.format("Numeric quantity mismatch ('%s' vs '%s'): cannot drop or alter numbers",
+                            dirtyNumbers, canonicalNumbers));
         }
 
         // 5. Lexical similarity check (e.g., blocks "рулон" -> "коробка", but allows "штука" -> "шт" via standardShortUnits)
@@ -154,7 +169,7 @@ public class MappingValidationService {
             }
         }
 
-        /* 7. Isolated semantic audit via LLM-as-a-Judge for non-trivial substitutions 
+        /* 7. Isolated semantic audit via LLM-as-a-Judge for non-trivial substitutions
          * (e.g., verifying "кубический метр" -> "м3" or "пог. м" -> "м")
          */
         try {
@@ -174,6 +189,22 @@ public class MappingValidationService {
             return quarantine(cleanDirty, cleanCanonical, "LLM Judge timeout/error: " + truncate(ex.getMessage(), 200));
         }
     }
+
+    // Extracts and normalizes numbers in order of appearance (e.g., "фл. 1,50 л" -> "1.5")
+    private static String extractNormalizedNumbers(String text) {
+        List<String> nums = new ArrayList<>();
+        Matcher m = NUMBER_PATTERN.matcher(text);
+
+        while (m.find()) {
+            String num = m.group().replace(',', '.');
+            if (num.contains(".")) {
+                num = num.replaceAll("0+$", "").replaceAll("\\.$", "");
+            }
+            nums.add(num);
+        }
+        return String.join(" ", nums);
+    }
+
 
     /**
      * Computes Jaro-Winkler lexical similarity between two unit strings after stripping periods
@@ -216,4 +247,5 @@ public class MappingValidationService {
         if (text == null) return "";
         return text.length() <= maxLen ? text : text.substring(0, maxLen - 3) + "...";
     }
+    
 }

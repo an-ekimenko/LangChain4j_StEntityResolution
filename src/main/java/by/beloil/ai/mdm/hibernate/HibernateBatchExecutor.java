@@ -54,12 +54,12 @@ public class HibernateBatchExecutor {
      * @param entities      list of JPA entities to persist; ignored if {@code null} or empty
      * @param <T>           the entity type
      */
-    public <T> void saveBatch(String operationName, List<T> entities) {
+    public <T> int saveBatch(String operationName, List<T> entities) {
         if (entities == null || entities.isEmpty()) {
-            return;
+            return 0;
         }
 
-        executeWithRetry(operationName, () -> {
+        return executeWithRetry(operationName, () -> {
             Transaction tx = null;
             try (Session session = sessionFactory.openSession()) {
                 tx = session.beginTransaction();
@@ -77,7 +77,7 @@ public class HibernateBatchExecutor {
                     }
                 }
                 tx.commit();
-                return null;
+                return entities.size();
             } catch (Exception e) {
                 if (tx != null && tx.isActive()) {
                     tx.rollback();

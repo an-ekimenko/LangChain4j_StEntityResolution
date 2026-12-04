@@ -176,17 +176,19 @@ public class EntityResolutionPipeline {
         }
 
 
-        // !!!4. Second pass: select only the delta of records (UIDDocument, Line, DateStart) requiring substitution
+        /*
+        //4. Second pass: select only the delta of records (UIDDocument, Line, DateStart) requiring substitution
         
         List<GoodsSpaceTypeEntity> recordsToFix = repository.fetchRecordsRequiringNormalization(
                 sourceViewName, activeDictionary);
         log.info("Found {} records requiring normalization for GoodsWholesale_AISpaceType.", recordsToFix.size());
-
+        
         if (!recordsToFix.isEmpty()) {
             //!!!repository.saveNormalizedRecordsBatch(recordsToFix);
         }
-
         return recordsToFix.size();
+        */
+        return repository.getSavedDictionaryEntriesCount();
         
     }
 }

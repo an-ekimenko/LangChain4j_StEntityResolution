@@ -5,6 +5,8 @@ import by.beloil.ai.mdm.model.GoodsSpaceTypeEntity;
 import by.beloil.ai.mdm.model.GoodsSpaceTypePK;
 import by.beloil.ai.mdm.model.UnitDictionaryEntity;
 import com.google.inject.Inject;
+import com.google.inject.Singleton;
+
 import lombok.RequiredArgsConstructor;
 
 import java.sql.Timestamp;
@@ -15,13 +17,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Repository responsible for reading and persisting Master Data Management (MDM)
  * unit normalization rules and resolved units of measurement overrides.
  */
+@Singleton
 @RequiredArgsConstructor(onConstructor_ = @Inject)
 public class MdmUnitRepository {
+	
+	private final AtomicInteger savedDictionaryEntriesCount = new AtomicInteger(0);
 
     private final HibernateBatchExecutor dbExecutor;
 
@@ -57,12 +63,23 @@ public class MdmUnitRepository {
 
     /**
      * Batch-persists newly discovered normalization rules (including {@code Status} and {@code ValidationReason})
-     * into {@code dbo.MDM_Unit_Dictionary}.
+     * into {@code dbo.MDM_Unit_Dictionary} and accumulates the total count of persisted entries.
      *
      * @param entries list of new dictionary entities to save
+     * @return number of persisted entries in this batch
      */
-    public void saveNewDictionaryEntries(List<UnitDictionaryEntity> entries) {
-        dbExecutor.saveBatch("saveNewDictionaryEntries", entries);
+    public int saveNewDictionaryEntries(List<UnitDictionaryEntity> entries) {
+        int saved = dbExecutor.saveBatch("saveNewDictionaryEntries", entries);
+        savedDictionaryEntriesCount.addAndGet(saved);
+        return saved;
+    }
+
+    /**
+     * Returns the total number of entries persisted into {@code dbo.MDM_Unit_Dictionary}
+     * during the current application run.
+     */
+    public int getSavedDictionaryEntriesCount() {
+        return savedDictionaryEntriesCount.get();
     }
 
     /**
