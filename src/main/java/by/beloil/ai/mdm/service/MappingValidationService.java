@@ -108,16 +108,23 @@ public class MappingValidationService {
      */
     public UnitDictionaryEntity validateAndBuildEntity(String dirtyName, String canonicalName, boolean isKnownCanonical) {
         String cleanDirty = dirtyName.trim();
-        String cleanCanonical = canonicalName.trim();
-
+        String cleanCanonical = canonicalName
+                .toLowerCase(Locale.ROOT)
+                /* Separates numerical values from letters/units of measurement written together with them
+                 * (including the square ² and cube ³ symbols) with a space (e.g., "1,5л" -> "1,5 л").
+                 */
+                .replaceAll("(\\d+(?:[.,]\\d+)?)([\\p{L}³²]+)", "$1 $2")
+                .replaceAll("\\s+", " ")
+                .trim();
+        
         // 1. Identical pair (no substitution needed) — auto-approve immediately without invoking the LLM judge
         if (cleanDirty.equals(cleanCanonical)) {
             return new UnitDictionaryEntity(cleanDirty, cleanCanonical, DictionaryStatus.AUTO_VERIFIED, "Exact match (no change required)");
         }
 
         // 2. Block unauthorized transliteration or translation into Latin script (e.g., "компл" -> "comp")
-        if (LATIN_PATTERN.matcher(cleanCanonical).matches() && !LATIN_PATTERN.matcher(cleanDirty).matches()) {
-            return quarantine(cleanDirty, cleanCanonical, "Unexpected Latin characters generated for Cyrillic input");
+        if (LATIN_PATTERN.matcher(cleanCanonical).matches()) {
+            return quarantine(cleanDirty, cleanCanonical, "Latin characters are not allowed in canonical unit name");
         }
 
         // 3. Check for forbidden placeholder words or refusal hallucinations (e.g., "б/у" -> "неизвестно" or "null")

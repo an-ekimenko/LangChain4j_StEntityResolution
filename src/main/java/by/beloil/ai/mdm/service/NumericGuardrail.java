@@ -7,10 +7,12 @@ import com.google.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.text.similarity.JaroWinklerSimilarity;
 import org.apache.commons.text.similarity.LevenshteinDistance;
+import org.apache.commons.text.similarity.CosineSimilarity;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -85,6 +87,26 @@ public class NumericGuardrail {
             "(\\d+(?:[.,]\\d+)?)[-\\s]*(?:(?:тыс|млн|млрд)\\.?\\s*)?" +
             "((?:(?:куб|кв|пог)\\.?\\s*)?[\\p{L}0-9³²]+\\.?(?:\\s*(?:куб|кв|пог)\\.?)?)?"
     );
+    
+    /**
+     * Matches words containing mixed Cyrillic and Latin scripts:
+     * <ul>
+     *   <li>{@code (?=[\p{L}]*[\p{IsCyrillic}])} — Positive lookahead: ensures at least one Cyrillic letter exists in the sequence.</li>
+     *   <li>{@code (?=[\p{L}]*[a-zA-Z])} — Positive lookahead: ensures at least one Latin letter exists in the same sequence.</li>
+     *   <li>{@code [\p{L}]+} — Captures the entire word consisting of any Unicode letters.</li>
+     * </ul>
+     */
+    private static final Pattern MIXED_SCRIPT_WORD = Pattern.compile("(?=[\\p{L}]*[\\p{IsCyrillic}])(?=[\\p{L}]*[a-zA-Z])[\\p{L}]+");
+    
+    /**
+     * Matches "number + attached/spaced unit" expressions inside compound strings
+     * (e.g., "0,9л", "4л", "10 литров", "455 гр.", "1,5 м3").
+     * Group 1 captures the numeric value; Group 2 captures the unit token (including optional trailing dot or superscript).
+     */
+    private static final Pattern COMPOUND_NUM_UNIT_PATTERN = Pattern.compile(
+            "(\\d+(?:[.,]\\d+)?)\\s*([\\p{L}0-9³²]+\\.?)"
+    );
+
 
     // ==================== INSTANCE FIELDS ====================
 
@@ -97,6 +119,22 @@ public class NumericGuardrail {
     private final List<StemRule> unitRules;
     private final List<StemRule> containerRules;
     private final UnknownRulesCollector unknownRulesCollector;
+    
+    private static final CosineSimilarity COSINE_SIMILARITY = new CosineSimilarity();
+
+    /**
+     * Vectorizes a word into character bigram frequency map with boundary markers.
+     * Example: "пара" -> {"^п": 1, "па": 1, "ар": 1, "ра": 1, "а$": 1}
+     */
+    private static Map<CharSequence, Integer> toBigramVector(String word) {
+        String padded = "^" + word.toLowerCase(Locale.ROOT) + "$";
+        Map<CharSequence, Integer> vector = new HashMap<>();
+        for (int i = 0; i < padded.length() - 1; i++) {
+            String bigram = padded.substring(i, i + 2);
+            vector.merge(bigram, 1, Integer::sum);
+        }
+        return vector;
+    }
 
     // ==================== CONSTRUCTORS ====================
 
@@ -303,7 +341,7 @@ public class NumericGuardrail {
      */
     private String enforceRuleCanonical(String proposedCanonical) {
         if (proposedCanonical == null || proposedCanonical.isBlank()) {
-            return proposedCanonical;
+            return proposedCanonical.toLowerCase(Locale.ROOT);
         }
         String lower = proposedCanonical.toLowerCase(Locale.ROOT).trim();
         String normalized = normalizeUnitSpacing(lower);
@@ -318,7 +356,7 @@ public class NumericGuardrail {
             // Check fuzzy container match for standalone typos (e.g., "бочкка" -> "бочка")
             String fuzzyContainer = resolveContainerFuzzy(WORD_SPLIT_PATTERN.split(normalized));
             if (!fuzzyContainer.isEmpty()) {
-                return fuzzyContainer;
+                return fuzzyContainer.toLowerCase(Locale.ROOT);
             }
             // Check standalone measurement unit match (excluding scale multipliers like "тыс. шт")
             String[] words = WORD_SPLIT_PATTERN.split(normalized);
@@ -329,65 +367,106 @@ public class NumericGuardrail {
                     return canonicalUnit;
                 }
             }
-            return proposedCanonical;
+            return proposedCanonical.toLowerCase(Locale.ROOT);
         }
 
-        // 2. Compound expression with numbers (e.g., "бочкка 205 л", "туб 100 мл", "порц 2/50 г"):
-        // Replace the leading container word if it matches containerRules or fuzzy typo threshold
-        String[] spaceTokens = proposedCanonical.trim().split("\\s+", 2);
-        String firstWordRaw = spaceTokens[0].toLowerCase(Locale.ROOT).replace(".", "");
-        String firstWordClean = WORD_SPLIT_PATTERN.matcher(firstWordRaw).replaceAll("");
+        // 2. Normalize compound expressions containing numbers, containers, and units
+        // (e.g., "канистра 4л", "пара (2 шт)", "порц 2/50 г")
+        String result = lower;
 
+        // 2a. Normalize leading container word using exact YAML rules or fuzzy matching
+        String[] spaceTokens = result.split("\\s+", 2);
+        String firstWordClean = WORD_SPLIT_PATTERN.matcher(spaceTokens[0]).replaceAll("");
         if (!firstWordClean.isEmpty()) {
-            // Try preserving hyphens first (e.g., "к-т"), then fallback to stripped word
-            String matchedContainer = resolveByRules(new String[]{firstWordRaw, firstWordClean}, containerRules, null);
+            String matchedContainer = resolveByRules(new String[]{firstWordClean}, containerRules, null);
             if (matchedContainer == null) {
                 String fuzzyMatch = resolveContainerFuzzy(new String[]{firstWordClean});
                 if (!fuzzyMatch.isEmpty()) {
                     matchedContainer = fuzzyMatch;
                 }
             }
-            if (matchedContainer != null && !matchedContainer.equalsIgnoreCase(spaceTokens[0])) {
-                return spaceTokens.length > 1
-                        ? matchedContainer + " " + spaceTokens[1]
-                        : matchedContainer;
+            if (matchedContainer != null) {
+                result = spaceTokens.length > 1
+                        ? matchedContainer.toLowerCase(Locale.ROOT) + " " + spaceTokens[1]
+                        : matchedContainer.toLowerCase(Locale.ROOT);
             }
         }
 
-        return proposedCanonical;
+        // 2b. Separate attached number-unit pairs ("4л" -> "4 л") and canonicalize units ("литров" -> "л")
+        Matcher matcher = COMPOUND_NUM_UNIT_PATTERN.matcher(result);
+        StringBuilder sb = new StringBuilder();
+        while (matcher.find()) {
+            String numPart = matcher.group(1);
+            String rawUnitPart = normalizeUnitSpacing(matcher.group(2));
+
+            // Preserve scale multipliers (e.g., "тыс", "млн") without converting them to base units
+            if (!resolveScaleMultiplier(rawUnitPart).isEmpty()) {
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(numPart + " " + rawUnitPart));
+                continue;
+            }
+
+            String canonicalUnit = resolveByRules(new String[]{rawUnitPart}, unitRules, rawUnitPart);
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(numPart + " " + canonicalUnit));
+        }
+        matcher.appendTail(sb);
+
+        return sb.toString().replaceAll("\\s+", " ").trim();
+
     }
 
     
     // ==================== RULE MATCHING & HELPERS ====================
+    
     /**
-     * Fuzzy fallback for matching misspelled container words (e.g., "канстра" -> "канистра")
-     * when exact stem/alias matching finds nothing. 
-     * Strictly restricted to words >= 5 chars with high lexical similarity (>= 0.90)
-     * to avoid false positives like "банка" vs "бочка".
+     * Resolves misspelled or mixed-script tokens (e.g., "паrа" -> "пара", "канстра" -> "канистра")
+     * using a hybrid of character bigram Cosine Similarity and Levenshtein edit distance
+     * against YAML container rules.
      */
-     private String resolveContainerFuzzy(String[] tokens) {
+    private String resolveContainerFuzzy(String[] tokens) {
         String bestCanonical = "";
-        double bestScore = 0.0;
+        double bestCosine = 0.0;
+
         for (String token : tokens) {
-             // Guardrails: ignore short words (< 5 chars), numbers, and stop-words
-             if (token.length() < 5 || token.matches(".\\d.") || STOP_WORDS.contains(token)) {
-                 continue;
-             }
-             int maxAllowedEdits = token.length() >= 8 ? 2 : 1;
-             for (StemRule rule : containerRules) {
-                  String candidate = rule.canonical().toLowerCase(Locale.ROOT);
-                  if (candidate.length() < 5) {
-                      continue;
-                  }
-                  int distance = LEVENSHTEIN.apply(token, candidate);
-                  if (distance <= maxAllowedEdits) {
-                      Double score = JARO_WINKLER.apply(token, candidate);
-                      if (score != null && score >= 0.90 && score > bestScore) {
-                          bestScore = score;
-                          bestCanonical = rule.canonical();
-                      }
-                  }
-             }
+            if (token.length() < 3
+                    || token.matches(".*\\d.*") // for example, just the volume value
+                    || STOP_WORDS.contains(token)
+                    || !resolveScaleMultiplier(token).isEmpty() // multipliers like "тыс" or "млн"
+                       // An approved unit of measurement like "л" or "шт"
+                    || resolveByRules(new String[]{token}, unitRules, null) != null) {
+                continue;
+            }
+
+            Map<CharSequence, Integer> tokenVector = toBigramVector(token);
+            int maxAllowedEdits = token.length() >= 8 ? 2 : 1;
+            // For 3-4 char words, 1 inner edit yields 0.50-0.60 bigram cosine; for >= 5 chars, require >= 0.65
+            double minCosine = token.length() < 5 ? 0.50 : 0.65;
+
+            for (StemRule rule : containerRules) {
+                List<String> targets = new ArrayList<>();
+                targets.add(rule.canonical().toLowerCase(Locale.ROOT));
+                if (rule.stemPrefix() != null && rule.stemPrefix().length() >= 3) {
+                    targets.add(rule.stemPrefix().toLowerCase(Locale.ROOT));
+                }
+
+                for (String candidate : targets) {
+                    if (candidate.length() < 3) {
+                        continue;
+                    }
+                    // For short words (3-4 chars), require matching first character to prevent collisions (e.g., "бак" vs "пак")
+                    if (token.length() < 5 && token.charAt(0) != candidate.charAt(0)) {
+                        continue;
+                    }
+
+                    int distance = LEVENSHTEIN.apply(token, candidate);
+                    if (distance <= maxAllowedEdits) {
+                        double cosine = COSINE_SIMILARITY.cosineSimilarity(tokenVector, toBigramVector(candidate));
+                        if (cosine >= minCosine && cosine > bestCosine) {
+                            bestCosine = cosine;
+                            bestCanonical = rule.canonical();
+                        }
+                    }
+                }
+            }
         }
         return bestCanonical;
      }
@@ -461,8 +540,8 @@ public class NumericGuardrail {
                    ))
                    .toList();
        }
-
-        
+       
+         
        // ==================== NESTED TYPES ====================
 
        /**
