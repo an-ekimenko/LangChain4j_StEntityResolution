@@ -2,52 +2,50 @@
 
 **An enterprise-grade, deterministic-guarded AI integration service for automated Master Data Management (MDM) entity resolution, powered by Java 17, LangChain4j, local LLM inference (Ollama), and Google Guice 7.**
 
-The service resolves and normalizes unstandardized units of measurement coming from volatile 1C ERP staging layers into canonical MDM standards for **SAP BW/4HANA** analytics, utilizing incremental dictionary caching, structured JSON outputs (`qwen2.5:7b`), and a non-destructive delta-override pattern.
+The service resolves unstandardized 1C ERP unit variants into canonical MDM standards for **SAP BW/4HANA** using a centrally governed dictionary (`MDM_Unit_Dictionary`), structured JSON (`qwen2.5:7b`), hybrid guardrails, and an **LLM-as-a-Judge** verification pipeline
 
 ---
 
 ## 🎯 Business Context & Data Flow Architecture
 
 ### The Problem
-Legacy ERP systems (1C) periodically overwrite staging tables (`GoodsWholesale` and `SpaceType`) every few hours, wiping out any manual or script-based fixes. Meanwhile, unstandardized text variants (`"к-т"`, `"туб. 15 мл"`, `"т.штук"`, `"пг/метр"`, `"кан. 4,5 л"`, `"бочк. 200л"`) fragment analytical reporting in **SAP BW/4HANA**.
+Legacy ERP systems (1C) periodically overwrite staging tables (`GoodsWholesale` and `SpaceType`) every few hours, wiping out any manual or script-based fixes. Meanwhile, unstandardized text variants (`"к-т"`, `"туб.15 мл"`, `"т.штук"`, `"пг/метр"`, `"кан. 4,5 л"`, `"бочЧк. 200л"`, `"Поrц. 150 грам"`) fragment analytical reporting in **SAP BW/4HANA**.
 
 ### The Solution: Non-Destructive Enrichment Layer
 
-Instead of mutating volatile staging tables, this service maintains a lightweight **exception-only override table** (`GoodsWholesale_AISpaceType`) backed by a moderated **AI knowledge cache** (`MDM_Unit_Dictionary`):
+Rather than mutating volatile staging tables, the service applies a centralized **MDM reference dictionary** (`MDM_Unit_Dictionary`) to map raw entries to canonical units on the fly:
+
+1. **Extraction & Filtering**: Extracts distinct raw names from staging views and filters out already known keys present in `MDM_Unit_Dictionary`.
+2. **AI Resolution**: Routes new variants to LangChain4j and local Ollama (`qwen2.5:7b`) to generate structured JSON mappings.
+3. **Guardrails & Auditing**: Validates outputs via `NumericGuardrail` (YAML rules, bigram cosine, and Levenshtein distance) and `MappingValidationService` (YAML guards and LLM-as-a-Judge).
+4. **Moderation & Ingestion**: Routes verified mappings into `MDM_Unit_Dictionary` while quarantining uncertain records. Downstream SAP BW/4HANA DTP processes perform a `LEFT JOIN` lookup to resolve entity names.
 
 ```text
 [1C ERP (3h Full Overwrite)]
        │
        ▼
-[Staging Views: GoodsWholesale_CHNG_DirtyST / GoodsWholesale_DirtyST]
-       │
-       ├──► (1) Extract DISTINCT st_Name ──► Filter out known keys from [MDM_Unit_Dictionary]
-       │                                            │
-       │                                     [Only New Variants]
-       │                                            ▼
-       │                             [LangChain4j + Ollama (qwen2.5:7b)]
-       │                                            │ (Structured JSON)
-       │                                            ▼
-       │                                   [NumericGuardrail] ──► YAML Rules + Levenshtein/Jaro-Winkler Audit
-       │                                      │            │
-       │                        (Unknowns) ◄──┘            ▼
-       │                             │       [MappingValidationService] ──► YAML Single-Letter Guard + LLM-as-a-Judge
-       │                             ▼                     │              │
-       │            [logs/*-candidates.yml]     [AUTO_VERIFIED]    [NEEDS_REVIEW]
-       │                                               │                  │
-       │                                               ▼                  ▼
-       │                                    [Active Rules in MDM_Unit_Dictionary] (Quarantined until manual approval)
-       │
-       └──► (2) Delta Lookup (LEFT JOIN) ──► Identify rows where st_Name != Active CanonicalName
-                                                    │
-                                                    ▼
-                                     [GoodsWholesale_AISpaceType] (Stores ONLY exceptions: UIDDocument, Line, SpaceType, DateStart)
-                                                    │
-                                                    ▼
-[Final Views: GoodsWholesale / GoodsWholesale_CHNG] (LEFT JOIN + ISNULL(st.SpaceType, ws.st_Name))
-       │
-       ▼
-[SAP BW/4HANA DTP Processes]
+[Staging Views] ──► (1) Extract DISTINCT st_Name ──► Filter [MDM_Unit_Dictionary]
+                                                              │
+                                                      [Only New Variants]
+                                                              │
+                                                              ▼
+                                              [LangChain4j + Ollama (qwen2.5:7b)]
+                                                              │
+                                                              ▼
+                                              [NumericGuardrail & Validation]
+                                              ┌───────────────┴───────────────┐
+                                              ▼                               ▼
+                                       [AUTO_VERIFIED]                 [NEEDS_REVIEW]
+                                              │                               │
+                                              ▼                               ▼
+                                     [MDM_Unit_Dictionary]           (Quarantined for review)
+                                              │                               │
+                                              └───────────────┬───────────────┘
+                                                              ▼
+                                     [Final Views: LEFT JOIN with Dictionary]
+                                                              │
+                                                              ▼
+                                                  [SAP BW/4HANA DTP Processes]
 ```
 
 ### Core Storage Entities
@@ -57,18 +55,19 @@ Instead of mutating volatile staging tables, this service maintains a lightweigh
 
 ## 🛡️ Key Engineering Features
 
-* **Incremental Dictionary Caching & Governance Lifecycle (`MDM_Unit_Dictionary`):** Deduplicates units before LLM inference and manages mappings through a 4-state `DictionaryStatus` lifecycle with `ValidationReason` audit logs: active normalization states (`AUTO_VERIFIED`, manually `APPROVED`), a quarantine state (`NEEDS_REVIEW`), and excluded mappings (`REJECTED`).
+* **Incremental Dictionary Caching & Governance Lifecycle (`MDM_Unit_Dictionary`):** Deduplicates units of measure prior to LLM inference and manages mappings through a 4-state `DictionaryStatus` lifecycle with `ValidationReason` audit logs: active normalization states (`AUTO_VERIFIED`, manually `APPROVED`), a quarantine state (`NEEDS_REVIEW`), and excluded mappings (`REJECTED`).
 * **Deterministic Composite Guardrails & Externalized Rules (`NumericGuardrail`):**
-  - **External YAML Rule Engines:** Moves measurement unit and container dictionaries to `config/unit-rules.yml` and `config/container-rules.yml` for updates without recompilation.
-  - **Composite Signature & Canonical Enforcement:** Uses structural signatures (`[scale_multiplier]:[container_anchor]:[standalone_unit]#[number:normalized_unit]`) to prevent collisions and enforce canonical names for standalone tokens and compound expressions.
-  - **Typo-Tolerant Container Matching:** Combines Levenshtein edit distance (e.g., `"канстра"` &rarr; `"канистра"`) and a Jaro-Winkler similarity threshold (`>= 0.90` for words &ge; 5 chars, e.g., `"боччка"` &rarr; `"бочка"`) to repair misspelled packaging tokens while preventing false positives on short words.
-  - **Automated Rule Discovery (`UnknownRulesCollector`):** Tracks unrecognized measurement units and container tokens in real time (`logs/unknown-units.log`) and generates frequency-ranked YAML templates (`logs/unit-rules-candidates.yml` and `logs/container-rules-candidates.yml`) formatted for direct insertion into production configs.
+  - **External YAML Rule Engines:** Externalizes measurement unit and container dictionaries into `config/unit-rules.yml` and `config/container-rules.yml` to enable rule updates without recompilation.
+  - **Composite Signature & Compound Canonical Enforcement:** Uses structural signatures (`[scale_multiplier]:[container_anchor]:[standalone_unit]#[number:normalized_unit]`) to prevent collisions, enforces lowercase canonical forms, separates attached numbers and units (e.g., `"1,5л"` &rarr; `"1,5 л"`), and normalizes embedded units across standalone tokens and compound expressions.
+  - **Hybrid Vector & Edit-Distance Container Matching:** Combines character bigram cosine similarity and Levenshtein edit distance (e.g., `"канстра"` &rarr; `"канистра"`, `"боччка"` &rarr; `"бочка"`) to repair misspelled packaging tokens against YAML rules while preventing false positives on short words.
+  - **Automated Rule Discovery (`UnknownRulesCollector`):** Tracks unrecognized measurement units and container tokens in real time (`logs/unknown-units.log`) and automatically generates frequency-ranked YAML templates (`logs/unit-rules-candidates.yml` and `logs/container-rules-candidates.yml`) formatted for direct insertion into production configs and LLM prompts.
 * **Multi-Stage Mapping Verification (`MappingValidationService`):**
   - **Config-Driven Canonical, Numeric & Single-Letter Protection:** Loads the full unit and container registries (`standardShortUnits`) from `config/unit-rules.yml` and `config/container-rules.yml`, automatically filtering single-character unit rules (`canonical.length() == 1`) from `unit-rules.yml` into a strict whitelist (`singleLetterUnitRules`). Preserves scale multipliers (`тыс`, `млн`, `млрд`) and exact numeric quantities (blocking drops like `"штука 180 грамм"` &rarr; `"шт"`), while preventing unverified collapses of full words into single-letter units (e.g., `"лист"` &rarr; `"л"`) via stem and alias checks.
-  - **Lexical & Script Auditing:** Prevents unauthorized Latin-Cyrillic substitution (`"компл"` ≠ `"comp"`) and scores string similarity via `JaroWinklerSimilarity`.
+  - **Lexical & Script Auditing:** Prevents unauthorized Latin-Cyrillic homoglyph substitution (`"компл"` &ne; `"comp"`) and scores string similarity via `JaroWinklerSimilarity`.
   - **LLM-as-a-Judge (`UnitVerifierAgent`):** Executes secondary AI checks on non-trivial substitutions (`DirtyName != CanonicalName`) to confirm semantic, dimensional, and packaging equivalence (e.g., approving `"погонный метр"` &rarr; `"м"` and `"туб 400 гр"` &rarr; `"туб 400 г"`, while rejecting `"туб 400 мл"` &rarr; `"туб 400 г"` or `"канистра 20 л"` &rarr; `"бочка 20 л"`).
 * **CPU-Optimized Inference & Resilient Batch Checkpointing:** Uses native Ollama JSON mode (`.format("json")`, `temperature = 0.0`), dynamic context filtering (`relevantCanonicals`), and small LLM inference batches (`batch_size: 5`). To prevent data loss on unexpected failures, normalized mappings are physically persisted into `MDM_Unit_Dictionary` in incremental checkpoints of 50 records via `HibernateBatchExecutor` (backed by exponential backoff with jitter).
 * **Shared-Dependency Deployment Topology:** Offloads third-party JARs to `../dependencies/` and generates YAML execution receipts (`exchange/result.yaml`).
+
 
 ---
 
