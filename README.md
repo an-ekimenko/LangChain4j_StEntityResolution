@@ -110,6 +110,7 @@ LangChain4j_StEntityResolution/
 * **Validation & NLP Metrics:** Apache Commons Text (`JaroWinklerSimilarity`, `LevenshteinDistance`), Regex Composite & YAML-Driven Guardrails
 * **Persistence & Pooling:** Hibernate ORM 6, HikariCP, MS SQL Server JDBC, P6Spy
 * **Serialization & Logging:** Jackson YAML, Log4j2 / SLF4J
+* **Testing:** JUnit 5 (Jupiter), Mockito
 
 ---
 
@@ -134,6 +135,17 @@ Review or extend the pre-configured normalization dictionaries in `config/` (no 
 - `config/unit-rules.yml` — defines canonical measurement units, word stems, and exact aliases (e.g., `"м3"`, `"шт"`, `"кг"`, `"л"`).
 - `config/container-rules.yml` — defines canonical packaging and container types, stems, and abbreviations (e.g., `"канистра"`, `"бочка"`, `"комплект"`).
 
+## 🧪 Testing
+
+The project includes unit and integration tests powered by **JUnit 5** and **Mockito**:
+
+* **`NumericGuardrailTest`**: Tests validation heuristics in `MappingValidationService` (Cyrillic enforcement, numeric isolation, and Jaro-Winkler similarity thresholds).
+* **`EntityResolutionPipelineTest`**: Verifies the end-to-end resolution workflow in `EntityResolutionPipeline`.
+
+Run tests via Maven:
+```bash
+mvn test
+```
 
 ### 3. Build & Run
 
