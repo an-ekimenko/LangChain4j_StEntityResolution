@@ -54,6 +54,11 @@ public class MappingValidationService {
     private static final Pattern LATIN_PATTERN = Pattern.compile(".*[a-zA-Z]+.*");
     
     private static final Pattern NUMBER_PATTERN = Pattern.compile("\\d+(?:[.,]\\d+)?");
+    
+    
+    // Matches unit abbreviations with superscript digits (e.g., "м2", "м3", "см2", "мм3")
+    private static final Pattern EXPONENT_UNIT_PATTERN = Pattern.compile("(?<![\\p{L}0-9])([а-яё]{1,3})([23])(?![\\p{L}0-9])");
+
 
 
     // Disallowed placeholder or refusal tokens that indicate LLM hallucinations
@@ -215,10 +220,11 @@ public class MappingValidationService {
         
     }
 
-    // Extracts and normalizes numbers in order of appearance (e.g., "фл. 1,50 л" -> "1.5")
+    // Extracts and normalizes numbers in order of appearance (e.g., "фл. 1,50 л" -> "1.5", ignoring "м3"/"м2")
     private static String extractNormalizedNumbers(String text) {
+        String withoutUnitExponents = EXPONENT_UNIT_PATTERN.matcher(text).replaceAll("$1");
         List<String> nums = new ArrayList<>();
-        Matcher m = NUMBER_PATTERN.matcher(text);
+        Matcher m = NUMBER_PATTERN.matcher(withoutUnitExponents);
 
         while (m.find()) {
             String num = m.group().replace(',', '.');
@@ -306,10 +312,14 @@ public class MappingValidationService {
     
     /**
      * Checks if the string contains a number not followed by a measurement unit
-     * (e.g., "бочка 175" -> true, "бочка 175 л" -> false, "порция 2/50 г" -> false).
+     * (e.g., "бочка 175" -> true, "бочка 175 л" -> false, "порция 2/50 г" -> false, "м3" -> false).
      */
     private boolean hasBareNumberWithoutUnit(String text) {
-        Matcher m = Pattern.compile("\\d+(?:[.,/]\\d+)?(?:\\s+[\\p{L}0-9³²]+)?").matcher(text);
+        // Strip exponent digits attached to unit symbols (e.g., "м3" -> "м", "см2" -> "см")
+        // so they are not mistaken for bare numeric quantities
+        String withoutUnitExponents = EXPONENT_UNIT_PATTERN.matcher(text).replaceAll("$1");
+
+        Matcher m = Pattern.compile("\\d+(?:[.,/]\\d+)?(?:\\s+[\\p{L}0-9³²]+)?").matcher(withoutUnitExponents);
         while (m.find()) {
             String match = m.group().trim();
             if (!match.matches(".*\\p{L}.*")) {
@@ -318,6 +328,7 @@ public class MappingValidationService {
         }
         return false;
     }
+
 
     /**
      * Finds approved canonicals in the dictionary starting with the incomplete unit

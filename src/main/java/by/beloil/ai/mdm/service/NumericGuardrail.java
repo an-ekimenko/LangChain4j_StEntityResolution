@@ -84,18 +84,21 @@ public class NumericGuardrail {
      * - "100-мм"      -> group(1) = "100",  group(2) = "мм"
      */
     private static final Pattern NUMBER_AND_UNIT_PATTERN = Pattern.compile(
-            "(\\d+(?:[.,]\\d+)?)[-\\s]*(?:(?:тыс|млн|млрд)\\.?\\s*)?" + // "бочка 0,5 куб. м" -> group(1) = "0,5"
+            "(\\d+(?:[.,]\\d+)?)[-\\s]*(?:(?:тыс|млн|млрд)\\.?\\s*)?" + 
             "((?:(?:куб|кв|пог)\\.?\\s*)?\\p{L}[\\p{L}0-9³²]*\\.?(?:\\s*(?:куб|кв|пог)\\.?)?)?" 
     );
 
+    // Extracts the unit of measurement when quantity equals 1:
+    // "1 шт.", "1,00 м²", "1.0 литр", "1 упак. 100 г" -> group(1) = "упак. 100 г"
+    private static final Pattern LONE_ONE_WITH_UNIT_PATTERN = Pattern.compile(
+         "^1(?:[.,]0+)?\\s+(\\p{L}[\\p{L}0-9³²\\s.]*)$"
+    );
     
     /**
      * Matches words containing mixed Cyrillic and Latin scripts:
-     * <ul>
-     *   <li>{@code (?=[\p{L}]*[\p{IsCyrillic}])} — Positive lookahead: ensures at least one Cyrillic letter exists in the sequence.</li>
-     *   <li>{@code (?=[\p{L}]*[a-zA-Z])} — Positive lookahead: ensures at least one Latin letter exists in the same sequence.</li>
-     *   <li>{@code [\p{L}]+} — Captures the entire word consisting of any Unicode letters.</li>
-     * </ul>
+     * - (?=[\p{L}]*[\p{IsCyrillic}]) — Positive lookahead: ensures at least one Cyrillic letter exists in the sequence.
+     * - (?=[\p{L}]*[a-zA-Z])} — Positive lookahead: ensures at least one Latin letter exists in the same sequence.
+     * - [\p{L}]+} — Captures the entire word consisting of any Unicode letters.
      */
     private static final Pattern MIXED_SCRIPT_WORD = Pattern.compile("(?=[\\p{L}]*[\\p{IsCyrillic}])(?=[\\p{L}]*[a-zA-Z])[\\p{L}]+");
     
@@ -237,21 +240,22 @@ public class NumericGuardrail {
 
     /**
      * Builds a composite structural signature in the format:
-     * {@code [scale_multiplier]:[container_anchor]:[standalone_unit]#[number:normalized_unit]}.
+     * {@code [scale_multiplier]:[container_anchor]:[residual_tokens]:[standalone_unit]#[number:normalized_unit]}.
      * <p>
      * Examples:
      * <ul>
-     *     <li>{@code "тыс.шт."}          &rarr; {@code "тыс::шт#"}</li>
-     *     <li>{@code "млн. куб. м"}      &rarr; {@code "млн::м3#"}</li>
-     *     <li>{@code "10 тыс. м. куб."}  &rarr; {@code "тыс::#10:м3"}</li>
-     *     <li>{@code "1 штука"}          &rarr; {@code "::#1:шт"}</li>
-     *     <li>{@code "боч"}              &rarr; {@code ":бочка:#"}</li>
-     *     <li>{@code "канистра 4,5 л"}   &rarr; {@code ":канистра:#4.5:л"}</li>
+     *     <li>{@code "тыс.шт."}                  &rarr; {@code "тыс:::шт#"}</li>
+     *     <li>{@code "млн. куб. м"}              &rarr; {@code "млн:::м3#"}</li>
+     *     <li>{@code "10 тыс. м. куб."}          &rarr; {@code "тыс:::#10:м3"}</li>
+     *     <li>{@code "1 штука"}                  &rarr; {@code ":::шт#"}</li>
+     *     <li>{@code "боч"}                      &rarr; {@code ":бочка::#"}</li>
+     *     <li>{@code "канистра 4,5 л"}           &rarr; {@code ":канистра::#4.5:л"}</li>
+     *     <li>{@code "канистра 18 л + смазка"}   &rarr; {@code ":канистра:смазка:#18:л"}</li>
      * </ul>
      */
     private String buildFullSignature(String text) {
         if (text == null) {
-            return "::#";
+            return ":::#";
         }
         String lower = text.toLowerCase(Locale.ROOT).trim();
         String[] words = WORD_SPLIT_PATTERN.split(lower);
@@ -268,81 +272,127 @@ public class NumericGuardrail {
         if (containerAnchor.isEmpty()) {
             // Fuzzy fallback for typos like "канстра" -> "канистра"
             containerAnchor = resolveContainerFuzzy(words)
-            		.replaceAll("\\(\\s*(\\d+(?:[.,]\\d+)?\\s+[\\p{L}0-9³²]+)\\s*\\)", " $1 "); // канистра (20 л) -> канистра 20 л
+                    .replaceAll("\\(\\s*(\\d+(?:[.,]\\d+)?\\s+[\\p{L}0-9³²]+)\\s*\\)", " $1 "); // канистра (20 л) -> канистра 20 л
 
             if (!containerAnchor.isEmpty()) {
                 log.debug("Fuzzy matched container typo in '{}' -> '{}'", text, containerAnchor);
             }
         }
 
-        if (containerAnchor.isEmpty()) {
-            // Skip container discovery if the whole phrase is already a known measurement unit (e.g., "погонный метр")
-            String normalizedPhrase = normalizeUnitSpacing(lower).replaceAll("^(?:тыс|млн|млрд)\\s+", "");
-            boolean isKnownUnitPhrase = !resolveByRules(new String[]{normalizedPhrase}, unitRules, "").isEmpty();
+        // Check if the entire normalized phrase is already a known multi-word unit (e.g., "погонный метр", "куб м")
+        String normalizedPhrase = normalizeUnitSpacing(lower).replaceAll("^(?:тыс|млн|млрд)\\s+", "");
+        boolean isKnownUnitPhrase = !resolveByRules(new String[]{normalizedPhrase}, unitRules, "").isEmpty();
 
-            if (!isKnownUnitPhrase) {
-                for (String word : words) {
-                    if (word.length() >= 3
-                            && !Character.isDigit(word.charAt(0)) // This is not a volume.
-                            && SCALE_PREFIX_MAP.get(word) == null // This is not a volume multiplier.
-                            && !STOP_WORDS.contains(word)
-                            && !MIXED_SCRIPT_WORD.matcher(word).matches() // This is not a container with scrambled Latin characters.
-                            && resolveByRules(new String[]{word}, unitRules, null) == null) {
-                            	unknownRulesCollector.recordUnknownContainer(word, text);
-                            }
+        if (containerAnchor.isEmpty() && !isKnownUnitPhrase) {
+            for (String word : words) {
+                if (word.length() >= 3
+                        && !Character.isDigit(word.charAt(0)) // Exclude numeric quantities
+                        && SCALE_PREFIX_MAP.get(word) == null // Exclude scale multipliers
+                        && !STOP_WORDS.contains(word)
+                        && !MIXED_SCRIPT_WORD.matcher(word).matches() // Exclude words with mixed Cyrillic/Latin characters
+                        && resolveByRules(new String[]{word}, unitRules, null) == null) {
+                    unknownRulesCollector.recordUnknownContainer(word, text);
                 }
             }
         }
+
         // 3. Search for "number + unit" pairs (e.g., "20 л" -> "20:л", "1 штука" -> "1:шт")
         Matcher matcher = NUMBER_AND_UNIT_PATTERN.matcher(lower);
         List<String> numTokens = new ArrayList<>();
         while (matcher.find()) {
-           // Extract and normalize the number (group 1)
-           String number = matcher.group(1).replace(',', '.');
-           if (number.contains(".")) {
-               number = number.replaceAll("0+$", "").replaceAll("\\.$", "");
-           }
-           // Extract and normalize the unit if present (group 2)
-           String rawUnit = matcher.group(2);
-           String normalizedUnit = "";
-           if (rawUnit != null && !rawUnit.isBlank()) {
-               String cleanUnit = normalizeUnitSpacing(rawUnit);
-               String matchedUnit = resolveByRules(new String[]{cleanUnit}, unitRules, null);
-               if (matchedUnit != null) {
-                   normalizedUnit = matchedUnit;
-               } else {
-                   normalizedUnit = cleanUnit;
-                   // Record as unknown unit only if it is not already a known container
-                   if (resolveByRules(new String[]{cleanUnit}, containerRules, null) == null) {
-                       unknownRulesCollector.recordUnknownUnit(cleanUnit, text);
-                   }
-               }
-           }
-           numTokens.add(number + ":" + normalizedUnit);
+            // Extract and normalize the number (group 1)
+            String number = matcher.group(1).replace(',', '.');
+            if (number.contains(".")) {
+                number = number.replaceAll("0+$", "").replaceAll("\\.$", ""); // 1.50 -> 1.5, 1.00 -> 1
+            }
+            // Extract and normalize the unit if present (group 2)
+            String rawUnit = matcher.group(2);
+            String normalizedUnit = "";
+            if (rawUnit != null && !rawUnit.isBlank()) {
+                String cleanUnit = normalizeUnitSpacing(rawUnit);
+                String matchedUnit = resolveByRules(new String[]{cleanUnit}, unitRules, null);
+                if (matchedUnit != null) {
+                    normalizedUnit = matchedUnit;
+                } else {
+                    normalizedUnit = cleanUnit;
+                    // Record as unknown unit only if it is not already a known container
+                    if (resolveByRules(new String[]{cleanUnit}, containerRules, null) == null) {
+                        unknownRulesCollector.recordUnknownUnit(cleanUnit, text);
+                    }
+                }
+            }
+            numTokens.add(number + ":" + normalizedUnit);
         }
-        
+
         // 4. Search for a standalone measurement unit when no "number + unit" pair was matched (e.g., "тыс.шт." -> "шт")
         boolean hasUnitAttachedToNumber = numTokens.stream()
-        		                                   .anyMatch(token -> !token.endsWith(":"));
+                .anyMatch(token -> !token.endsWith(":"));
         String standaloneUnit = "";
         if (!hasUnitAttachedToNumber) {
-            String normalizedPhrase = normalizeUnitSpacing(lower)
-                    .replaceAll("^(?:тыс|млн|млрд)\\s+", "");
-            standaloneUnit = resolveByRules(new String[]{normalizedPhrase}, unitRules, "");
-            if (standaloneUnit.isEmpty()) {
-                standaloneUnit = resolveByRules(words, unitRules, "");
+            standaloneUnit = isKnownUnitPhrase
+                    ? resolveByRules(new String[]{normalizedPhrase}, unitRules, "")
+                    : resolveByRules(words, unitRules, "");
+        }
+
+        // 5. Collect unrecognized descriptive tokens (e.g., "смазка" in "канистра 18 л + смазка")
+        // so the LLM cannot silently drop trailing modifiers during canonicalization
+        List<String> residualTokens = isKnownUnitPhrase
+                ? List.of()
+                : extractResidualTokens(words, containerAnchor);
+
+        // Collapse standalone "1 <unit>" (e.g., "1 шт", "1 штука") into a bare unit signature
+        // when no container, scale multiplier, or extra descriptive tokens are present
+        if (containerAnchor.isEmpty() && scalePrefix.isEmpty() && residualTokens.isEmpty() && numTokens.size() == 1) {
+            String singleToken = numTokens.get(0);
+            if (singleToken.startsWith("1:") && !singleToken.endsWith(":")) {
+                return ":::" + singleToken.substring(2) + "#";
             }
         }
-        
-        
-        return scalePrefix + ":" + containerAnchor + ":" + standaloneUnit + "#" + String.join(",", numTokens);
+
+        String residualPart = String.join("_", residualTokens);
+        return scalePrefix + ":" + containerAnchor + ":" + residualPart + ":" + standaloneUnit + "#" + String.join(",", numTokens);
     }
-     
+
+    /**
+     * Extracts sorted residual words that do not match any known container, unit, scale multiplier,
+     * number, or stop word. Preserves arbitrary trailing qualifiers (e.g., "+ смазка", "и смазка 200г")
+     * inside the structural signature.
+     */
+    private List<String> extractResidualTokens(String[] words, String resolvedContainer) {
+        List<String> residuals = new ArrayList<>();
+        for (String word : words) {
+            if (word.isEmpty()
+                    || Character.isDigit(word.charAt(0))
+                    || STOP_WORDS.contains(word)
+                    || !resolveScaleMultiplier(word).isEmpty()) {
+                continue;
+            }
+            // Skip known containers and measurement units
+            if (resolveByRules(new String[]{word}, containerRules, null) != null
+                    || resolveByRules(new String[]{word}, unitRules, null) != null) {
+                continue;
+            }
+            // Skip container typos already resolved via fuzzy matching
+            if (!resolvedContainer.isEmpty() && resolvedContainer.equals(resolveContainerFuzzy(new String[]{word}))) {
+                continue;
+            }
+            residuals.add(word);
+        }
+        residuals.sort(Comparator.naturalOrder());
+        return residuals;
+    }
+
+
+
     /**
      * Enforces canonical names from YAML rules on {@code proposedCanonical}:
-     * 1. Replaces standalone containers/units (e.g., "бан" -> "банка", "к-т" -> "комплект", "куб. м" -> "м3").
-     * 2. Replaces container abbreviations or typos inside compound expressions
-     *    (e.g., "бочкка 205 л" -> "бочка 205 л", "туб 100 мл" -> "туба 100 мл", "порц 2/50 г" -> "порция 2/50 г").
+     * 1. Collapses standalone {@code "1 <unit>"} without a container into the bare canonical unit
+     *    (e.g., {@code "1 шт"} &rarr; {@code "шт"}, {@code "1 штука"} &rarr; {@code "шт"}).
+     * 2. Replaces standalone containers/units (e.g., {@code "бан"} &rarr; {@code "банка"},
+     *    {@code "к-т"} &rarr; {@code "комплект"}, {@code "куб. м"} &rarr; {@code "м3"}).
+     * 3. Replaces container abbreviations or typos and normalizes units inside compound expressions
+     *    (e.g., {@code "бочкка 205 л"} &rarr; {@code "бочка 205 л"}, {@code "порц 2/50 г"} &rarr; {@code "порция 2/50 г"},
+     *    {@code "канистра 15 л и смазка 200г"} &rarr; {@code "канистра 15 л и смазка 200 г"}).
      */
     private String enforceRuleCanonical(String proposedCanonical) {
         if (proposedCanonical == null || proposedCanonical.isBlank()) {
@@ -350,6 +400,20 @@ public class NumericGuardrail {
         }
         String lower = proposedCanonical.toLowerCase(Locale.ROOT).trim();
         String normalized = normalizeUnitSpacing(lower);
+
+        // 0. Collapse standalone "1 <unit>" without container or extra qualifiers (e.g., "1 шт", "1 штука" -> "шт")
+        Matcher loneOneMatcher = LONE_ONE_WITH_UNIT_PATTERN.matcher(normalized);
+        if (loneOneMatcher.matches()) {
+            String candidateUnit = loneOneMatcher.group(1).trim();
+            boolean hasScale = Arrays.stream(WORD_SPLIT_PATTERN.split(candidateUnit))
+                    .anyMatch(w -> !resolveScaleMultiplier(w).isEmpty());
+            if (!hasScale) {
+                String canonicalUnit = resolveByRules(new String[]{candidateUnit}, unitRules, null);
+                if (canonicalUnit != null) {
+                    return canonicalUnit;
+                }
+            }
+        }
 
         // 1. Standalone container or unit match (no digits present)
         if (!normalized.matches(".*\\d.*")) {
@@ -372,11 +436,11 @@ public class NumericGuardrail {
                     return canonicalUnit;
                 }
             }
-            return proposedCanonical.toLowerCase(Locale.ROOT);
+            return lower;
         }
 
         // 2. Normalize compound expressions containing numbers, containers, and units
-        // (e.g., "канистра 4л", "пара (2 шт)", "порц 2/50 г")
+        // (e.g., "канистра 4л", "пара (2 шт)", "порц 2/50 г", "канистра 15 л и смазка 200г")
         String result = lower;
 
         // 2a. Normalize leading container word using exact YAML rules or fuzzy matching
@@ -416,8 +480,8 @@ public class NumericGuardrail {
         matcher.appendTail(sb);
 
         return sb.toString().replaceAll("\\s+", " ").trim();
-
     }
+
 
     
     // ==================== RULE MATCHING & HELPERS ====================
@@ -443,8 +507,15 @@ public class NumericGuardrail {
 
             Map<CharSequence, Integer> tokenVector = toBigramVector(token);
             int maxAllowedEdits = token.length() >= 8 ? 2 : 1;
-            // For 3-4 char words, 1 inner edit yields 0.50-0.60 bigram cosine; for >= 5 chars, require >= 0.65
-            double minCosine = token.length() < 5 ? 0.50 : 0.65;
+            // For 3-char words, require >= 0.50 (1 matching boundary bigram);
+            // for 4-char words, 1 inner edit yields 1/3 ≈ 0.333 bigram cosine;
+            // for >= 5 chars, require >= 0.65
+            double minCosine = switch (token.length()) {
+                case 3 -> 0.50;
+                case 4 -> 0.30;
+                default -> 0.65;
+            };
+
 
             for (StemRule rule : containerRules) {
                 List<String> targets = new ArrayList<>();
