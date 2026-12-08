@@ -63,7 +63,7 @@ Rather than mutating volatile staging tables, the service applies a centralized 
   - **Automated Rule Discovery (`UnknownRulesCollector`):** Tracks unrecognized measurement units and container tokens in real time (`logs/unknown-units.log`) and automatically generates frequency-ranked YAML templates (`logs/unit-rules-candidates.yml` and `logs/container-rules-candidates.yml`) formatted for direct insertion into production configs and LLM prompts.
 * **Multi-Stage Mapping Verification (`MappingValidationService`):**
   - **Config-Driven Canonical, Numeric & Single-Letter Protection:** Loads and validates the full unit and container registries (`standardShortUnits`) from `config/unit-rules.yml` and `config/container-rules.yml`, automatically filtering single-character unit rules (`canonical.length() == 1`) from `unit-rules.yml` into a strict whitelist (`singleLetterUnitRules`). Preserves scale multipliers (`тыс`, `млн`, `млрд`) and exact numeric quantities (blocking drops like `"штука 180 грамм"` &rarr; `"шт"`), while preventing invalid collapses of full words into single-letter units (e.g., `"лист"` &rarr; `"л"`) via stem and alias checks.
-  - **Strict Cyrillic & Lexical Auditing:** Enforces Cyrillic MDM standards by quarantining entries containing Latin characters (e.g., rejecting `"comp"` for `"компл"`) and evaluates string similarity via `JaroWinklerSimilarity`.
+  - **Strict Cyrillic & Number-Stripped Lexical Auditing:** Enforces Cyrillic MDM standards by quarantining Latin characters (e.g., rejecting `"comp"` for `"компл"` or replacing `"паrа"` with `"пара"`) and evaluating string similarity via `JaroWinklerSimilarity` after stripping numeric values to prevent quantity or container suffixes from distorting scores.
   - **LLM-as-a-Judge (`UnitVerifierAgent`):** Executes secondary AI validation on non-trivial substitutions (`DirtyName != CanonicalName`) to confirm semantic, dimensional, and packaging accuracy (e.g., approving `"погонный метр"` &rarr; `"м"` and `"туб 400 гр"` &rarr; `"туб 400 г"`, while rejecting `"туб 400 мл"` &rarr; `"туб 400 г"` or `"канистра 20 л"` &rarr; `"бочка 20 л"`).
 * **CPU-Optimized Inference & Resilient Batch Checkpointing:** Utilizes native Ollama JSON mode (`.format("json")`, `temperature = 0.0`), dynamic context filtering (`relevantCanonicals`), and small LLM inference batches (`batch_size: 5`). To prevent data loss on unexpected failures, normalized mappings are periodically persisted into `MDM_Unit_Dictionary` in incremental checkpoints of 50 records via `HibernateBatchExecutor` (backed by exponential backoff with jitter).
 * **Shared-Dependency Deployment Topology:** Centralizes third-party JAR dependencies in `../dependencies/` and generates structured YAML execution receipts (`exchange/result.yaml`).
@@ -84,24 +84,23 @@ The project is structured under `LangChain4j_StEntityResolution/` with configura
   * `repository/`: SQL delta lookup (`LEFT JOIN`), dictionary loading, and SAP BW `YYYYMMDD` date parsing (`MdmUnitRepository.java`).
   * `service/`: Core business logic containing LangChain4j declarative AI services (`UnitNormalizerAgent.java`, `UnitVerifierAgent.java`), composite regex guardrails (`NumericGuardrail.java`), multi-stage validation (`MappingValidationService.java`), unrecognized token tracking (`UnknownRulesCollector.java`), and the 4-step orchestrator (`EntityResolutionPipeline.java`).
   * Root launcher: `MainLauncher.java` for CLI bootstrap (`fsv` flag support), explicit JVM termination, and YAML receipt generation.
+* **`src/test/java/by/beloil/ai/mdm/service/`**: JUnit 5 and Mockito tests verifying validation rules (`NumericGuardrailTest.java`) and the resolution pipeline (`EntityResolutionPipelineTest.java`).
 * **`src/main/resources/`**: Log4j2 configuration (`Log4j2.xml`) and P6Spy SQL mutation filter (`spy.properties`).
 * **`pom.xml`**: Maven build configuration with external `../dependencies/` runtime packaging.
 
 ```text
 LangChain4j_StEntityResolution/
-├── config/                    # External configuration files & rule dictionaries (properties.yaml, Hibernate MS SQL, unit-rules.yml, container-rules.yml)
-├── exchange/                  # Execution status receipts for external schedulers (result.yaml)
-├── logs/                      # Runtime logs (commons.log, p6spy.log, unknown-units.log) & YAML rule candidates
-├── src/main/
-│   ├── java/by/beloil/ai/mdm/
-│   │   ├── config/            # Configuration models and DI bindings (Google Guice)
-│   │   ├── hibernate/         # Session manager, batching, and Exponential Backoff retries
-│   │   ├── model/             # JPA entities, enums, and DTOs (including LangChain4j JSON schemas)
-│   │   ├── repository/        # Native SQL delta queries and SAP BW date parsing
-│   │   ├── service/           # AI agents, entity resolution pipeline, guardrails, unknown rules collector, and LLM-as-a-Judge
-│   │   └── MainLauncher.java  # CLI application entry point
-│   └── resources/             # Logging and SQL telemetry configurations (Log4j2, P6Spy)
-└── pom.xml                    # Maven build descriptor
+├── config/               # External configuration files & rule dictionaries
+├── exchange/             # Execution status receipts
+├── logs/                 # Runtime logs & YAML rule candidates
+├── src/
+│   ├── main/
+│   │   └── java/by/beloil/ai/mdm/   # Основной код приложения и сервисы
+│   └── test/
+│       └── java/by/beloil/ai/mdm/service/
+│           ├── EntityResolutionPipelineTest.java
+│           └── NumericGuardrailTest.java
+└── pom.xml               # Maven build descriptor
 ```
 
 ## 🛠 Tech Stack
