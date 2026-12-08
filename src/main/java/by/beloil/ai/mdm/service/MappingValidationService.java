@@ -106,7 +106,10 @@ public class MappingValidationService {
      * @param isKnownCanonical {@code true} if the canonical name already existed in the approved dictionary
      * @return populated {@link UnitDictionaryEntity} ready for persistence
      */
-    public UnitDictionaryEntity validateAndBuildEntity(String dirtyName, String canonicalName, boolean isKnownCanonical) {
+    public UnitDictionaryEntity validateAndBuildEntity(String dirtyName, 
+    		                                           String canonicalName, 
+    		                                           //boolean isKnownCanonical
+    		                                           Set<String> existingCanonicals) {
         String cleanDirty = dirtyName.trim();
         String cleanCanonical = canonicalName
                 .toLowerCase(Locale.ROOT)
@@ -117,11 +120,25 @@ public class MappingValidationService {
                 .replaceAll("\\s+", " ")
                 .trim();
         
-        // 1. Identical pair (no substitution needed) — auto-approve immediately without invoking the LLM judge
+        boolean isKnownCanonical = existingCanonicals != null && 
+        		                   existingCanonicals.contains(cleanCanonical);
+        
+        // 1a. Check for missing measurement unit after a number (e.g., "бочка 175")
+        if (hasBareNumberWithoutUnit(cleanCanonical)) {
+            List<String> candidates = findDimensionCandidates(cleanCanonical, existingCanonicals);
+            String hint = candidates.isEmpty()
+                    ? "No matching canonicals with explicit unit found in dictionary"
+                    : "Suggested canonicals from dictionary: " + String.join(", ", candidates);
+            return quarantine(cleanDirty, cleanCanonical,
+                    "Missing measurement unit after number. " + hint);
+        }
+        
+        // 1b. Identical pair (no substitution needed) — auto-approve immediately without invoking the LLM judge
         if (cleanDirty.equals(cleanCanonical)) {
             return new UnitDictionaryEntity(cleanDirty, cleanCanonical, DictionaryStatus.AUTO_VERIFIED, "Exact match (no change required)");
         }
-
+        
+       
         // 2. Block unauthorized transliteration or translation into Latin script (e.g., "компл" -> "comp")
         if (LATIN_PATTERN.matcher(cleanCanonical).matches()) {
             return quarantine(cleanDirty, cleanCanonical, "Latin characters are not allowed in canonical unit name");
@@ -195,6 +212,7 @@ public class MappingValidationService {
             log.warn("LLM judge invocation failed for pair '{}' -> '{}'. Sending to quarantine.", cleanDirty, cleanCanonical, ex);
             return quarantine(cleanDirty, cleanCanonical, "LLM Judge timeout/error: " + truncate(ex.getMessage(), 200));
         }
+        
     }
 
     // Extracts and normalizes numbers in order of appearance (e.g., "фл. 1,50 л" -> "1.5")
@@ -214,20 +232,51 @@ public class MappingValidationService {
 
 
     /**
-     * Computes Jaro-Winkler lexical similarity between two unit strings after stripping periods
-     * and normalizing whitespace.
+     * Computes Jaro-Winkler lexical similarity between two unit strings after stripping numbers,
+     * periods, and normalizing whitespace so that shared numeric quantities do not artificially
+     * inflate similarity when container names are substituted.
+     * <p>
+     * Examples:
+     * <ul>
+     *   <li>{@code "емкость 50 л"} vs {@code "бочка 50 л"} &rarr; {@code "емкость л"} vs {@code "бочка л"} (score ~0.65 &lt; 0.72, quarantined)</li>
+     *   <li>{@code "бч 200 л"} vs {@code "бочка 200 л"} &rarr; {@code "бч л"} vs {@code "бочка л"} (score ~0.68 &lt; 0.72, quarantined)</li>
+     *   <li>{@code "боччка 200лит"} vs {@code "бочка 200 л"} &rarr; {@code "боччка лит"} vs {@code "бочка л"} (score ~0.83 &ge; 0.72, allowed)</li>
+     *   <li>{@code "каниста 15 литров"} vs {@code "канистра 15 л"} &rarr; {@code "каниста литров"} vs {@code "канистра л"} (score ~0.84 &ge; 0.72, allowed)</li>
+     * </ul>
      *
      * @param s1 first string
      * @param s2 second string
      * @return similarity score in the range {@code [0.0, 1.0]}
      */
     private double computeNormalizedSimilarity(String s1, String s2) {
-        // Strip periods and collapse extra whitespace before comparing strings
-        String n1 = s1.toLowerCase(Locale.ROOT).replace(".", "").replaceAll("\\s+", " ").trim();
-        String n2 = s2.toLowerCase(Locale.ROOT).replace(".", "").replaceAll("\\s+", " ").trim();
+        String n1 = stripNumbersAndPunctuation(s1);
+        String n2 = stripNumbersAndPunctuation(s2);
+
+        // Fallback to raw normalized strings if either input consisted solely of numbers
+        if (n1.isEmpty() || n2.isEmpty()) {
+            n1 = s1.toLowerCase(Locale.ROOT).replace(".", "").replaceAll("\\s+", " ").trim();
+            n2 = s2.toLowerCase(Locale.ROOT).replace(".", "").replaceAll("\\s+", " ").trim();
+        }
+
         Double score = jaroWinkler.apply(n1, n2);
         return score != null ? score : 0.0;
     }
+
+    /**
+     * Removes numeric values (integers, decimals, fractions) and punctuation,
+     * collapsing extra whitespace into single spaces (e.g., {@code "боччка 200лит"} &rarr; {@code "боччка лит"}).
+     *
+     * @param text input unit string
+     * @return normalized string containing only lexical tokens
+     */
+    private String stripNumbersAndPunctuation(String text) {
+        return text.toLowerCase(Locale.ROOT)
+                .replace(".", " ")
+                .replaceAll("\\d+(?:[.,/]\\d+)?", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
 
     /**
      * Logs a warning and constructs a quarantined {@link UnitDictionaryEntity} with status {@link DictionaryStatus#NEEDS_REVIEW}.
@@ -255,4 +304,34 @@ public class MappingValidationService {
         return text.length() <= maxLen ? text : text.substring(0, maxLen - 3) + "...";
     }
     
+    /**
+     * Checks if the string contains a number not followed by a measurement unit
+     * (e.g., "бочка 175" -> true, "бочка 175 л" -> false, "порция 2/50 г" -> false).
+     */
+    private boolean hasBareNumberWithoutUnit(String text) {
+        Matcher m = Pattern.compile("\\d+(?:[.,/]\\d+)?(?:\\s+[\\p{L}0-9³²]+)?").matcher(text);
+        while (m.find()) {
+            String match = m.group().trim();
+            if (!match.matches(".*\\p{L}.*")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Finds approved canonicals in the dictionary starting with the incomplete unit
+     * (e.g., for "бочка 175" finds "бочка 175 кг", "бочка 175 л").
+     */
+    private List<String> findDimensionCandidates(String incompleteCanonical, Set<String> existingCanonicals) {
+        if (existingCanonicals == null || existingCanonicals.isEmpty()) {
+            return List.of();
+        }
+        String prefix = incompleteCanonical.toLowerCase(Locale.ROOT).trim() + " ";
+        return existingCanonicals.stream()
+                .filter(c -> c.toLowerCase(Locale.ROOT).startsWith(prefix))
+                .sorted()
+                .toList();
+    }
+
 }

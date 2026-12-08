@@ -23,6 +23,7 @@
         <log4j2.version>2.23.1</log4j2.version>
         <commons.text.version>1.15.0</commons.text.version>
         <slf4j-api.version>2.0.20</slf4j-api.version>
+        <junit.version>5.11.3</junit.version>
     </properties>
 
      <dependencies>
@@ -110,6 +111,37 @@
             <version>${lombok.version}</version>
             <scope>provided</scope>
         </dependency>
+        
+        <!-- ========================================== -->
+        <!-- JUnit Testing                                -->
+        <!-- ========================================== -->
+        <!-- The base engine JUnit 5 (Jupiter API) -->
+    	<dependency>
+        	<groupId>org.junit.jupiter</groupId>
+       		<artifactId>junit-jupiter-api</artifactId>
+       		<version>${junit.version}</version>
+      	  	<scope>test</scope>
+    	</dependency>
+	    <!-- The module supports parameterized tests -->
+	    <dependency>
+    	    <groupId>org.junit.jupiter</groupId>
+	        <artifactId>junit-jupiter-params</artifactId>
+    	    <version>${junit.version}</version>
+        	<scope>test</scope>
+    	</dependency>
+	    <!-- The engine for running tests (Runtime Engine) -->
+    	<dependency>
+	        <groupId>org.junit.jupiter</groupId>
+        	<artifactId>junit-jupiter-engine</artifactId>
+        	<version>${junit.version}</version>
+        	<scope>test</scope>
+    	</dependency>
+    	<dependency>
+    		<groupId>org.mockito</groupId>
+    		<artifactId>mockito-junit-jupiter</artifactId>
+    		<version>5.14.2</version>
+    		<scope>test</scope>
+		</dependency>
     </dependencies>
 
 

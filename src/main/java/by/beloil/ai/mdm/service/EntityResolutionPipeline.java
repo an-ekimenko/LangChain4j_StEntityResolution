@@ -145,15 +145,13 @@ public class EntityResolutionPipeline {
                     String canonical = group.canonicalName().trim();
                     if (canonical.isEmpty()) continue;
 
-                    boolean isKnownCanonical = existingCanonicals.contains(canonical);
-
                     for (String variant : group.variants()) {
                         if (variant == null) continue;
                         String cleanVariant = variant.trim();
                         if (!cleanVariant.isEmpty() && !allKnownDirtyKeys.contains(cleanVariant)) {
-                            // Run multi-stage validation (Jaro-Winkler + LLM-as-a-Judge)
+                            // Run multi-stage validation (Jaro-Winkler + LLM-as-a-Judge + missing unit check)
                             UnitDictionaryEntity validatedEntity = validationService.validateAndBuildEntity(
-                                    cleanVariant, canonical, isKnownCanonical);
+                                    cleanVariant, canonical, existingCanonicals);
 
                             allKnownDirtyKeys.add(cleanVariant);
                             batchEntries.add(validatedEntity);
@@ -165,6 +163,7 @@ public class EntityResolutionPipeline {
                         }
                     }
                 }
+
 
                 // Checkpoint: persist each batch immediately to the DB so progress is not lost on failures
                 if (!batchEntries.isEmpty()) {

@@ -79,14 +79,15 @@ public class NumericGuardrail {
      * - group(2): optional simple or composite unit (e.g., "шт", "куб. м", "м куб.", "пог. м")
      *
      * Examples:
-     * - "15,5 куб. м" -> group(1) = "15,5", group(2) = "куб. м"
+     * - "бочка 0,5 куб. м" -> group(1) = "0,5", group(2) = "куб. м"
      * - "1 тыс. шт."  -> group(1) = "1",    group(2) = "шт."
      * - "100-мм"      -> group(1) = "100",  group(2) = "мм"
      */
     private static final Pattern NUMBER_AND_UNIT_PATTERN = Pattern.compile(
-            "(\\d+(?:[.,]\\d+)?)[-\\s]*(?:(?:тыс|млн|млрд)\\.?\\s*)?" +
-            "((?:(?:куб|кв|пог)\\.?\\s*)?[\\p{L}0-9³²]+\\.?(?:\\s*(?:куб|кв|пог)\\.?)?)?"
+            "(\\d+(?:[.,]\\d+)?)[-\\s]*(?:(?:тыс|млн|млрд)\\.?\\s*)?" + // "бочка 0,5 куб. м" -> group(1) = "0,5"
+            "((?:(?:куб|кв|пог)\\.?\\s*)?\\p{L}[\\p{L}0-9³²]*\\.?(?:\\s*(?:куб|кв|пог)\\.?)?)?" 
     );
+
     
     /**
      * Matches words containing mixed Cyrillic and Latin scripts:
@@ -104,7 +105,7 @@ public class NumericGuardrail {
      * Group 1 captures the numeric value; Group 2 captures the unit token (including optional trailing dot or superscript).
      */
     private static final Pattern COMPOUND_NUM_UNIT_PATTERN = Pattern.compile(
-            "(\\d+(?:[.,]\\d+)?)\\s*([\\p{L}0-9³²]+\\.?)"
+    		"(\\d+(?:[.,]\\d+)?)\\s*(\\p{L}[\\p{L}0-9³²]*\\.?)" 
     );
 
 
@@ -131,6 +132,7 @@ public class NumericGuardrail {
         Map<CharSequence, Integer> vector = new HashMap<>();
         for (int i = 0; i < padded.length() - 1; i++) {
             String bigram = padded.substring(i, i + 2);
+            // V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> remappingFunction)
             vector.merge(bigram, 1, Integer::sum);
         }
         return vector;
@@ -265,7 +267,9 @@ public class NumericGuardrail {
         String containerAnchor = resolveByRules(words, containerRules, "");
         if (containerAnchor.isEmpty()) {
             // Fuzzy fallback for typos like "канстра" -> "канистра"
-            containerAnchor = resolveContainerFuzzy(words);
+            containerAnchor = resolveContainerFuzzy(words)
+            		.replaceAll("\\(\\s*(\\d+(?:[.,]\\d+)?\\s+[\\p{L}0-9³²]+)\\s*\\)", " $1 "); // канистра (20 л) -> канистра 20 л
+
             if (!containerAnchor.isEmpty()) {
                 log.debug("Fuzzy matched container typo in '{}' -> '{}'", text, containerAnchor);
             }
@@ -279,9 +283,10 @@ public class NumericGuardrail {
             if (!isKnownUnitPhrase) {
                 for (String word : words) {
                     if (word.length() >= 3
-                            && !Character.isDigit(word.charAt(0))
-                            && SCALE_PREFIX_MAP.get(word) == null
+                            && !Character.isDigit(word.charAt(0)) // This is not a volume.
+                            && SCALE_PREFIX_MAP.get(word) == null // This is not a volume multiplier.
                             && !STOP_WORDS.contains(word)
+                            && !MIXED_SCRIPT_WORD.matcher(word).matches() // This is not a container with scrambled Latin characters.
                             && resolveByRules(new String[]{word}, unitRules, null) == null) {
                             	unknownRulesCollector.recordUnknownContainer(word, text);
                             }
@@ -322,7 +327,7 @@ public class NumericGuardrail {
         String standaloneUnit = "";
         if (!hasUnitAttachedToNumber) {
             String normalizedPhrase = normalizeUnitSpacing(lower)
-                    .replaceAll("^(?:тыс|млн|млрд)\s+", "");
+                    .replaceAll("^(?:тыс|млн|млрд)\\s+", "");
             standaloneUnit = resolveByRules(new String[]{normalizedPhrase}, unitRules, "");
             if (standaloneUnit.isEmpty()) {
                 standaloneUnit = resolveByRules(words, unitRules, "");
@@ -341,7 +346,7 @@ public class NumericGuardrail {
      */
     private String enforceRuleCanonical(String proposedCanonical) {
         if (proposedCanonical == null || proposedCanonical.isBlank()) {
-            return proposedCanonical.toLowerCase(Locale.ROOT);
+            return "";
         }
         String lower = proposedCanonical.toLowerCase(Locale.ROOT).trim();
         String normalized = normalizeUnitSpacing(lower);
@@ -517,7 +522,7 @@ public class NumericGuardrail {
        * (e.g., "шт." -> "шт", "куб.  м" -> "куб м").
        */
        private String normalizeUnitSpacing(String raw) {
-         return raw.replace(".", " ").trim().replaceAll("\s+", " ");
+         return raw.replace(".", " ").trim().replaceAll("\\s+", " ");
        }
        
        /**
