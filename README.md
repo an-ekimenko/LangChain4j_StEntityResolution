@@ -95,10 +95,11 @@ LangChain4j_StEntityResolution/
 ├── logs/                 # Runtime logs & YAML rule candidates
 ├── src/
 │   ├── main/
-│   │   └── java/by/beloil/ai/mdm/   # Основной код приложения и сервисы
+│   │   └── java/by/beloil/ai/mdm/   # The main application code and services
 │   └── test/
 │       └── java/by/beloil/ai/mdm/service/
 │           ├── EntityResolutionPipelineTest.java
+│           ├── MappingValidationServiceTest.java
 │           └── NumericGuardrailTest.java
 └── pom.xml               # Maven build descriptor
 ```
@@ -139,8 +140,15 @@ Review or extend the pre-configured normalization dictionaries in `config/` (no 
 
 The project includes unit and integration tests powered by **JUnit 5** and **Mockito**:
 
-* **`NumericGuardrailTest`**: Tests validation heuristics in `MappingValidationService` (Cyrillic enforcement, numeric isolation, and Jaro-Winkler similarity thresholds).
-* **`EntityResolutionPipelineTest`**: Verifies the end-to-end resolution workflow in `EntityResolutionPipeline`.
+* **`NumericGuardrailTest`**: Tests structural signature enforcement (separating `"канистра 18 л"` from `"канистра 18 л + смазка"`), unit collapsing (`"1 шт"` → `"шт"`), preservation of trailing modifiers (`"+ смазка"`), and compound expression normalization (`"канистра 15 л и смазка 200г"` → `"канистра 15 л и смазка 200 г"`) in `NumericGuardrail`.
+** **`MappingValidationServiceTest`**: Verifies multi-stage validation heuristics in `MappingValidationService`, including Cyrillic enforcement (quarantining `"паrа (2 шт)"`), numeric and scale multiplier isolation (blocking `"канистра 20 л"` → `"канистра 10 л"` and `"тыс. шт."` → `"шт"`), single-letter unit protection (preventing `"лист"` → `"л"`), and Jaro-Winkler similarity thresholds (`>= 0.72`, allowing `"боччка 200лит"` → `"бочка 200 л"` while quarantining `"фляга 20 литров"` → `"бочка 20 л"`).
+* **`EntityResolutionPipelineTest`**: Verifies the end-to-end resolution workflow in `EntityResolutionPipeline`, including dictionary deduplication (skipping `"шт."`), dynamic prompt context filtering (retaining `"бочка 175 л"` while excluding `"ведро 10 л"`), LLM-as-a-Judge routing for valid normalizations (`"боччка 200лит"` → `"бочка 200 л"`), guardrail reversion of unsafe substitutions (`"емкость 50 л"` and `"лист"`), and quarantine classification for incomplete units (`"бочка 175"`).
+
+Run tests via Maven:
+
+```bash
+mvn test
+```
 
 Run tests via Maven:
 ```bash
