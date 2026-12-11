@@ -2,6 +2,7 @@ package by.beloil.ai.mdm;
 
 import by.beloil.ai.mdm.config.AIProxyModule;
 import by.beloil.ai.mdm.config.AppConfig;
+import by.beloil.ai.mdm.config.AppPathResolver;
 import by.beloil.ai.mdm.service.EntityResolutionPipeline;
 import by.beloil.ai.mdm.service.UnknownRulesCollector;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -12,6 +13,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.hibernate.SessionFactory;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -86,20 +88,21 @@ public class MainLauncher {
     }
 
     /**
-     * Writes a structured execution summary receipt to {@code exchange/result.yaml}
-     * for downstream monitoring and ETL orchestration tools.
+     * Writes a YAML execution receipt ({@code exchange/result.yaml}) summarizing the pipeline run.
+     * <p>
+     * Creates the {@code exchange} directory relative to the application root if it does not exist,
+     * and records the status, timestamp, affected record count, execution duration, and an optional error message.
      *
-     * @param status         execution outcome ({@code SUCCESS} or {@code FAILED})
-     * @param recordsUpdated number of normalized records upserted into the target table
+     * @param status         the final execution status (e.g., {@code "SUCCESS"} or {@code "ERROR"})
+     * @param recordsUpdated the number of records upserted during execution
      * @param durationMs     total execution duration in milliseconds
-     * @param error          error message if the run failed, or {@code null} on success
+     * @param error          error details if the run failed, or {@code null} when successful
      */
     private static void writeExecutionReceipt(String status, int recordsUpdated, long durationMs, String error) {
         try {
-            File exchangeDir = new File("exchange");
-            if (!exchangeDir.exists()) {
-                exchangeDir.mkdirs();
-            }
+            Path exchangeDirPath = AppPathResolver.resolve("exchange");
+            Files.createDirectories(exchangeDirPath);
+
             Map<String, Object> receipt = new LinkedHashMap<>();
             receipt.put("status", status);
             receipt.put("timestamp", LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
@@ -108,10 +111,12 @@ public class MainLauncher {
             if (error != null) {
                 receipt.put("error", error);
             }
+
             ObjectMapper yamlMapper = new ObjectMapper(new YAMLFactory());
-            yamlMapper.writeValue(new File(exchangeDir, "result.yaml"), receipt);
+            yamlMapper.writeValue(exchangeDirPath.resolve("result.yaml").toFile(), receipt);
         } catch (Exception e) {
             log.error("Failed to write execution receipt file exchange/result.yaml", e);
         }
     }
+
 }

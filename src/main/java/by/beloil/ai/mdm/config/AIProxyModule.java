@@ -1,20 +1,21 @@
 package by.beloil.ai.mdm.config;
 
-import by.beloil.ai.mdm.model.GoodsSpaceTypeEntity;
-import by.beloil.ai.mdm.model.UnitDictionaryEntity;
-import by.beloil.ai.mdm.service.NumericGuardrail;
-import by.beloil.ai.mdm.service.UnitNormalizerAgent;
-import by.beloil.ai.mdm.service.UnitVerifierAgent;
-import by.beloil.ai.mdm.service.UnknownRulesCollector;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.google.inject.AbstractModule;
 import com.google.inject.Provides;
 import com.google.inject.Singleton;
+
+import by.beloil.ai.mdm.model.UnitDictionaryEntity;
+import by.beloil.ai.mdm.service.NumericGuardrail;
+import by.beloil.ai.mdm.service.UnitNormalizerAgent;
+import by.beloil.ai.mdm.service.UnitVerifierAgent;
+import by.beloil.ai.mdm.service.UnknownRulesCollector;
 import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.ChatLanguageModel;
 import dev.langchain4j.model.ollama.OllamaChatModel;
+
 import dev.langchain4j.service.AiServices;
 import org.hibernate.SessionFactory;
 import org.hibernate.cfg.Configuration;
@@ -24,6 +25,8 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Set;
+
+
 
 /**
  * Google Guice dependency injection module that configures and provides singleton instances
@@ -44,7 +47,7 @@ public class AIProxyModule extends AbstractModule {
         ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
         try {
         	//return mapper.readValue(new File("config/properties.yaml"), AppConfig.class);
-        	return mapper.readValue(resolveConfigPath("config/properties.yaml").toFile(), AppConfig.class);
+        	return mapper.readValue(AppPathResolver.resolve("config/properties.yaml").toFile(), AppConfig.class);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to load config/properties.yaml", e);
         }
@@ -60,7 +63,7 @@ public class AIProxyModule extends AbstractModule {
     @Singleton
     public SessionFactory provideSessionFactory() {
         return new Configuration()
-        		.configure(resolveConfigPath("config/Hibernate.cfg.xml").toFile())
+        		.configure(AppPathResolver.resolve("config/Hibernate.cfg.xml").toFile())
                 .addAnnotatedClass(UnitDictionaryEntity.class)
                 //.addAnnotatedClass(GoodsSpaceTypeEntity.class)
                 .buildSessionFactory();
@@ -150,7 +153,7 @@ public class AIProxyModule extends AbstractModule {
     public UnitRulesConfig provideUnitRulesConfig() {
         ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
         try {
-        	return mapper.readValue(resolveConfigPath("config/unit-rules.yml").toFile(), UnitRulesConfig.class);
+        	return mapper.readValue(AppPathResolver.resolve("config/unit-rules.yml").toFile(), UnitRulesConfig.class);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to load config/unit-rules.yml", e);
         }
@@ -167,37 +170,12 @@ public class AIProxyModule extends AbstractModule {
     public ContainerRulesConfig provideContainerRulesConfig() {
         ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
         try {
-            return mapper.readValue(resolveConfigPath("config/container-rules.yml").toFile(), ContainerRulesConfig.class);
+            return mapper.readValue(AppPathResolver.resolve("config/container-rules.yml").toFile(), ContainerRulesConfig.class);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to load config/container-rules.yml", e);
         }
     }
     
-    /**
-     * Resolves a configuration file path relative to the application's execution root.
-     * <p>
-     * When running from a packaged JAR, resolves relative to the JAR's parent directory.
-     * When running from an IDE (e.g., {@code target/classes}), falls back to the current working directory.
-     *
-     * @param relativePath the relative path to the configuration file
-     * @return the resolved {@link Path}, or the unadjusted relative path if location lookup fails
-     */
-    private Path resolveConfigPath(String relativePath) {
-        try {
-            Path codeSource = Path.of(AIProxyModule.class.getProtectionDomain()
-                    .getCodeSource().getLocation().toURI());
-            /* Use the parent directory if running from a .jar; 
-             * otherwise use the current working directory (e.g., IDE target/classes)
-             */
-            Path baseDir = java.nio.file.Files.isRegularFile(codeSource)
-                    ? codeSource.getParent()
-                    : Path.of("").toAbsolutePath();
-            return baseDir.resolve(relativePath);
-        } catch (Exception e) {
-            return Path.of(relativePath);
-        }
     }
-
-}
 
 
